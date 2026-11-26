@@ -637,6 +637,45 @@ impl Selected<'_> {
         })
     }
 
+    pub fn retain(mut self) -> Result<()> {
+        let (scope, from) = Edge::Before.resolve(&self.location, None)?;
+        let (_, to) = Edge::After.resolve(&self.location, None)?;
+        let list = ast::StmtList::cast(scope.node.clone())
+            .ok_or("retain requires a statement or a region of its block")?;
+        let contents = block_contents(&list)?;
+        let first = contents.partition_point(|e| e.text_range().end() <= from - scope.offset());
+        let end = contents.partition_point(|e| e.text_range().start() < to - scope.offset());
+        self.location.region = None;
+        self.edit(|editor, _, _| {
+            let before = &contents[..first];
+            let header = before.iter().rposition(|e| {
+                e.as_node()
+                    .and_then(|n| ast::AnyAttr::cast(n.clone()))
+                    .is_some_and(|a| a.kind().is_inner())
+            });
+            let start = header.map_or(0, |i| {
+                i + 1
+                    + usize::from(
+                        before
+                            .get(i + 1)
+                            .is_some_and(|e| e.kind() == SyntaxKind::WHITESPACE),
+                    )
+            });
+            let after = &contents[end..];
+            let spacing = usize::from(
+                after
+                    .first()
+                    .is_some_and(|e| e.kind() == SyntaxKind::WHITESPACE),
+            );
+            for discarded in [&before[start..], &after[spacing..]] {
+                if let (Some(a), Some(b)) = (discarded.first(), discarded.last()) {
+                    editor.delete_all(a.clone()..=b.clone());
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn remove(mut self) -> Result<()> {
         if let Some(node) = self.location.object()
             && let Some(call) = node.parent().and_then(ast::MethodCallExpr::cast)

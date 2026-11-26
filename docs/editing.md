@@ -291,6 +291,8 @@ Both boundary queries search the current scope and must each match one object. T
 
 A region depends on code order: code added upstream between its boundaries becomes part of it. Selecting a whole function, loop or branch avoids this when one already covers the reused code.
 
+`retain()` keeps the selected statements in their block and removes the rest. For example, `source.select(region)?.retain()?` keeps the region above, including its comments. A single statement can be retained the same way.
+
 ### Extracting a function
 
 ```rust
