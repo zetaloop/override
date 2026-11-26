@@ -460,8 +460,12 @@ impl Matcher {
             | Self::Import(name)
             | Self::Call(name)
             | Self::Record(name)
-            | Self::Pattern(name)
             | Self::Macro(name) => *name = resolve::symbol(name, edition)?,
+            Self::Pattern(text) => {
+                *text = fragment::pattern(text, edition)
+                    .map(|p| fragment::spelling(p.syntax()))
+                    .or_else(|_| resolve::symbol(text, edition))?;
+            }
             Self::Implementation(ty) => {
                 *ty = fragment::spelling(fragment::ty(ty, edition)?.syntax())
             }
@@ -512,13 +516,16 @@ impl Matcher {
             Self::Record(expected) => ast::RecordExpr::cast(node.clone())
                 .and_then(|record| record.path())
                 .is_some_and(|path| resolve::matches_path(&path, expected)),
-            Self::Pattern(expected) => ast::RecordPat::cast(node.clone())
-                .and_then(|pattern| pattern.path())
-                .or_else(|| {
-                    ast::TupleStructPat::cast(node.clone()).and_then(|pattern| pattern.path())
-                })
-                .or_else(|| ast::PathPat::cast(node.clone()).and_then(|pattern| pattern.path()))
-                .is_some_and(|path| resolve::matches_path(&path, expected)),
+            Self::Pattern(expected) => ast::Pat::cast(node.clone()).is_some_and(|pat| {
+                fragment::spelling(node) == *expected
+                    || match pat {
+                        ast::Pat::RecordPat(p) => p.path(),
+                        ast::Pat::TupleStructPat(p) => p.path(),
+                        ast::Pat::PathPat(p) => p.path(),
+                        _ => None,
+                    }
+                    .is_some_and(|p| resolve::matches_path(&p, expected))
+            }),
             Self::Arm(expected) => ast::MatchArm::cast(node.clone())
                 .and_then(|arm| arm.pat())
                 .is_some_and(|pattern| {
@@ -585,4 +592,21 @@ pub(crate) fn arguments(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::ArgList>
     ast::CallExpr::cast(node.clone())
         .and_then(|call| call.arg_list())
         .or_else(|| ast::MethodCallExpr::cast(node.clone()).and_then(|call| call.arg_list()))
+}
+
+pub(crate) fn field_list(node: &ra_ap_syntax::SyntaxNode) -> Option<ra_ap_syntax::SyntaxNode> {
+    node.children()
+        .find(|n| {
+            ast::FieldList::can_cast(n.kind())
+                || matches!(
+                    n.kind(),
+                    SyntaxKind::RECORD_EXPR_FIELD_LIST | SyntaxKind::RECORD_PAT_FIELD_LIST
+                )
+        })
+        .or_else(|| {
+            ast::TypeAlias::cast(node.clone())?
+                .ty()
+                .filter(|t| matches!(t, ast::Type::TupleType(_)))
+                .map(|t| t.syntax().clone())
+        })
 }

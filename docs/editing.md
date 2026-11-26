@@ -22,7 +22,7 @@ Each step searches within the results of the previous one. `item`, `call` and `a
 | `macro_call("assert_eq")` | A macro invocation |
 | `import("std::io::Write")` | An import path |
 | `record("State")` | A record construction |
-| `pattern("Command::Repeat")` | A named destructuring pattern |
+| `pattern("Command::Repeat")`, `pattern("[first, ..]")` | A destructuring pattern by constructor path, or an exact pattern |
 | `arm("Command::Print")` | A match arm for a named pattern |
 | `binding("message")` | A binding in a pattern |
 | `for_loop()`, `while_loop()`, `loop_expr()` | A loop |
@@ -166,7 +166,7 @@ source.select(item("run"))?.add_attribute("#[inline]")?;
 | Operation | Input and effect |
 | :--- | :--- |
 | `rename("name")` | Changes a declaration name or import alias |
-| `set_binding("mut value")` | Changes a selected named binding's pattern, including its `mut`, `ref` or `@` modifiers |
+| `set_binding("mut value")` | Replaces a pattern, including a parameter or field's binding. Use `_` to ignore the value. |
 | `set_visibility("pub(crate)")` | Changes declaration visibility; `""` selects private visibility |
 | `add_attribute("#[inline]")` | Adds an attribute before the declaration header |
 | `add_field("field: Type")` | Adds a named field, or a tuple field when given just its type. On a unit struct or variant, the first field determines the form. On a record expression, accepts an initializer such as `"field: value"` |
@@ -197,7 +197,7 @@ source.select(item("run").while_loop())?.set_condition("self.ready()")?;
 
 Use `value()` to select an existing initializer or discriminant as an expression. For example, `.field("workspaces").value()` followed by `.wrap("Arc::new(_)")` wraps the original field value, including when the initializer uses field shorthand.
 
-To let a destructuring pattern accept other fields, add `..`:
+To let a record, tuple or slice pattern accept other fields or elements, add `..`:
 
 ```rust
 source.select(item("run").pattern("State"))?.add_rest()?;

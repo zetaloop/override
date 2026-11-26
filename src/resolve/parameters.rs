@@ -6,6 +6,7 @@ use crate::{Result, Source, fragment, source::Location};
 
 #[derive(PartialEq)]
 enum Condition {
+    Rest,
     Flag(usize),
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -57,6 +58,7 @@ impl Condition {
 
     fn enabled(&self, facts: &[Flag], unknown: &mut Option<usize>) -> Option<bool> {
         match self {
+            Self::Rest => Some(false),
             Self::Flag(i) => {
                 let fact = &facts[*i];
                 if fact.value.is_none() && fact.shared {
@@ -117,7 +119,7 @@ fn feasible<const N: usize>(
         };
         let (pmin, pmax) = counts(p);
         let (amin, amax) = counts(a);
-        if pmin > amax || amin > pmax {
+        if pmin > amax && !a.contains(&Condition::Rest) || amin > pmax {
             return false;
         }
     }
@@ -133,7 +135,7 @@ fn feasible<const N: usize>(
 
 pub(super) fn corresponding(
     params: &[SyntaxNode],
-    args: &[ast::Expr],
+    args: &[SyntaxNode],
     selected: &[usize],
     source: &Source,
     declaration: &Location,
@@ -171,7 +173,13 @@ pub(super) fn corresponding(
         .collect::<Vec<_>>();
     let args = args
         .iter()
-        .map(|a| condition(a.syntax(), false))
+        .map(|a| {
+            if ast::RestPat::can_cast(a.kind()) {
+                Condition::Rest
+            } else {
+                condition(a, false)
+            }
+        })
         .collect::<Vec<_>>();
     if params == args {
         return match selected {

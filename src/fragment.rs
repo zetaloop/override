@@ -74,19 +74,16 @@ pub(crate) fn one<N: AstNode>(root: &SyntaxNode) -> Result<N> {
     {
         return Err("fragment contains extra declarations".into());
     }
+    if let Some(node) = N::cast(root.clone()) {
+        return Ok(node);
+    }
     let mut nodes = root.descendants().filter_map(N::cast).filter(|node| {
-        if node.syntax() == root {
-            return true;
-        }
-        for parent in node.syntax().ancestors().skip(1) {
-            if N::can_cast(parent.kind()) {
-                return false;
-            }
-            if &parent == root {
-                break;
-            }
-        }
-        true
+        !node
+            .syntax()
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p != root)
+            .any(|p| N::can_cast(p.kind()))
     });
     let node = nodes.next().ok_or("fragment has no matching syntax node")?;
     if nodes.next().is_some() {
@@ -123,11 +120,16 @@ pub(crate) fn signature(text: &str, edition: Edition) -> Result<ast::Fn> {
 }
 
 pub(crate) fn binding(text: &str, edition: Edition) -> Result<ast::IdentPat> {
-    let function = signature(&format!("fn f({text}: ())"), edition)?;
-    one::<ast::Param>(function.syntax())?
-        .pat()
-        .and_then(|pattern| ast::IdentPat::cast(pattern.syntax().clone()))
+    ast::IdentPat::cast(pattern(text, edition)?.syntax().clone())
         .ok_or_else(|| "expected a named binding".into())
+}
+
+pub(crate) fn pattern(text: &str, edition: Edition) -> Result<ast::Pat> {
+    let parsed = expression(&format!("match () {{ {text} => () }}"), edition)?;
+    let arm = one::<ast::MatchArm>(parsed.syntax())?;
+    arm.pat()
+        .filter(|_| arm.guard().is_none())
+        .ok_or_else(|| "expected a pattern".into())
 }
 
 pub(crate) fn path(text: &str, edition: Edition) -> Result<ast::Path> {

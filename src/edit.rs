@@ -30,7 +30,18 @@ impl Selected<'_> {
     pub fn rename(self, name: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
             let new = fragment::name(name, edition)?;
-            if let Some(tree) = ast::UseTree::cast(node.clone()) {
+            if let Some(binding) = ast::IdentPat::cast(node.clone()) {
+                let (edit, pat) = SyntaxEditor::with_ast_node(&binding);
+                edit.replace(
+                    pat.name().ok_or("missing binding name")?.syntax(),
+                    new.syntax(),
+                );
+                replace_pattern(
+                    editor,
+                    node,
+                    ast::Pat::cast(edit.finish().new_root().clone()).unwrap(),
+                );
+            } else if let Some(tree) = ast::UseTree::cast(node.clone()) {
                 if let Some(old) = tree.rename().and_then(|rename| rename.name()) {
                     editor.replace(old.syntax(), new.syntax());
                 } else {
@@ -54,11 +65,10 @@ impl Selected<'_> {
 
     pub fn set_binding(self, binding: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
-            if !ast::IdentPat::can_cast(node.kind()) {
-                return Err("selected object is not a binding".into());
-            }
-            let binding = fragment::binding(binding, edition)?;
-            editor.replace(node, binding.syntax());
+            let old = ast::Pat::cast(node.clone())
+                .or_else(|| node.children().find_map(ast::Pat::cast))
+                .ok_or("selected object has no pattern")?;
+            replace_pattern(editor, old.syntax(), fragment::pattern(binding, edition)?);
             Ok(())
         })
     }
@@ -133,95 +143,93 @@ impl Selected<'_> {
     pub fn add_field(mut self, declaration: &str) -> Result<()> {
         let position = self.insertion()?;
         self.edit(|editor, node, edition| {
-            let list = node.children().find(|node| {
-                matches!(
-                    node.kind(),
-                    SyntaxKind::RECORD_FIELD_LIST
-                        | SyntaxKind::TUPLE_FIELD_LIST
-                        | SyntaxKind::RECORD_EXPR_FIELD_LIST
-                )
-            });
-            let Some(list) = list else {
-                if !matches!(node.kind(), SyntaxKind::STRUCT | SyntaxKind::VARIANT) {
-                    return Err("selected object has no field list".into());
-                }
-                if let Some(position) = &position {
-                    insertion(node, position)?;
-                }
-                let fields = if let Ok(parsed) =
-                    fragment::file(&format!("struct S({declaration});"), edition)
-                {
-                    fragment::one::<ast::TupleField>(&parsed)?;
-                    fragment::one::<ast::TupleFieldList>(&parsed)?
-                        .syntax()
-                        .clone()
-                } else {
-                    let parsed = fragment::file(&format!("struct S {{ {declaration} }}"), edition)?;
-                    fragment::one::<ast::RecordField>(&parsed)?;
-                    fragment::one::<ast::RecordFieldList>(&parsed)?
-                        .syntax()
-                        .clone()
-                };
-                let record = ast::RecordFieldList::can_cast(fields.kind());
-                if record
-                    && let Some(semi) =
-                        ast::Struct::cast(node.clone()).and_then(|s| s.semicolon_token())
-                {
-                    editor.replace_with_many(semi, vec![whitespace(" "), fields.into()]);
-                } else {
-                    let anchor = node
-                        .children()
-                        .find_map(ast::GenericParamList::cast)
-                        .map(|l| l.syntax().clone())
-                        .or_else(|| {
-                            node.children()
-                                .find_map(ast::Name::cast)
-                                .map(|n| n.syntax().clone())
-                        })
-                        .ok_or("declaration has no name")?;
-                    let position = Position::after(anchor);
-                    if record {
-                        editor.insert_all(position, vec![whitespace(" "), fields.into()]);
-                    } else {
-                        editor.insert(position, fields);
+            let parse = |kind| -> Result<_> {
+                let text = match kind {
+                    SyntaxKind::RECORD_FIELD_LIST => format!("struct S {{ {declaration} }}"),
+                    SyntaxKind::TUPLE_FIELD_LIST => format!("struct S({declaration});"),
+                    SyntaxKind::RECORD_EXPR_FIELD_LIST => {
+                        format!("fn f() {{ S {{ {declaration} }} }}")
                     }
-                }
-                return Ok(());
+                    SyntaxKind::RECORD_PAT_FIELD_LIST => {
+                        format!("fn f(S {{ {declaration} }}: ()) {{}}")
+                    }
+                    _ => unreachable!(),
+                };
+                let parsed = fragment::file(&text, edition)?;
+                let list = parsed
+                    .descendants()
+                    .find(|n| n.kind() == kind)
+                    .ok_or("missing field list")?;
+                let mut fields = list.children();
+                let field = fields
+                    .next()
+                    .filter(|_| fields.next().is_none())
+                    .ok_or("expected one field")?;
+                Ok((list, field))
             };
-            let field = match list.kind() {
-                SyntaxKind::RECORD_FIELD_LIST => {
-                    let parsed = fragment::file(&format!("struct S {{ {declaration} }}"), edition)?;
-                    fragment::one::<ast::RecordField>(&parsed)?.syntax().clone()
-                }
-                SyntaxKind::TUPLE_FIELD_LIST => {
-                    let parsed = fragment::file(&format!("struct S({declaration});"), edition)?;
-                    fragment::one::<ast::TupleField>(&parsed)?.syntax().clone()
-                }
-                SyntaxKind::RECORD_EXPR_FIELD_LIST => {
-                    let parsed = fragment::expression(&format!("S {{ {declaration} }}"), edition)?;
-                    fragment::one::<ast::RecordExprField>(parsed.syntax())?
-                        .syntax()
-                        .clone()
-                }
-                _ => unreachable!(),
-            };
-            append(editor, &list, field.into(), position.as_ref())
+            if let Some(list) = crate::select::field_list(node).or_else(|| positional_pattern(node))
+            {
+                let field = if ast::Pat::can_cast(list.kind()) {
+                    fragment::pattern(declaration, edition)?.syntax().clone()
+                } else if ast::TupleType::can_cast(list.kind()) {
+                    fragment::ty(declaration, edition)?.syntax().clone()
+                } else {
+                    parse(list.kind())?.1
+                };
+                return append(editor, &list, field.into(), position.as_ref());
+            }
+            let owner =
+                ast::VariantDef::cast(node.clone()).ok_or("selected object has no field list")?;
+            if let Some(position) = &position {
+                insertion(node, position)?;
+            }
+            let (fields, _) = parse(SyntaxKind::TUPLE_FIELD_LIST)
+                .or_else(|_| parse(SyntaxKind::RECORD_FIELD_LIST))?;
+            let record = ast::RecordFieldList::can_cast(fields.kind());
+            let elements = record
+                .then(|| whitespace(" "))
+                .into_iter()
+                .chain([fields.into()])
+                .collect();
+            if record
+                && let Some(semi) =
+                    ast::Struct::cast(node.clone()).and_then(|s| s.semicolon_token())
+            {
+                editor.replace_with_many(semi, elements);
+            } else {
+                let anchor = node
+                    .children()
+                    .find_map(ast::GenericParamList::cast)
+                    .map(|l| l.syntax().clone())
+                    .or_else(|| owner.name().map(|n| n.syntax().clone()))
+                    .ok_or("declaration has no name")?;
+                editor.insert_all(Position::after(anchor), elements);
+            }
+            Ok(())
         })
     }
 
-    pub fn add_rest(self) -> Result<()> {
+    pub fn add_rest(mut self) -> Result<()> {
+        let position = self.insertion()?;
         self.edit(|editor, node, _| {
             let list = ast::RecordPat::cast(node.clone())
-                .and_then(|pattern| pattern.record_pat_field_list())
-                .ok_or("selected object is not a record pattern")?;
-            if list.rest_pat().is_some() {
+                .and_then(|p| p.record_pat_field_list())
+                .map(|l| l.syntax().clone())
+                .or_else(|| positional_pattern(node))
+                .ok_or("selected pattern has no members")?;
+            if list.children().any(|n| {
+                ast::RestPat::can_cast(n.kind())
+                    || ast::IdentPat::cast(n)
+                        .and_then(|p| p.pat())
+                        .is_some_and(|p| matches!(p, ast::Pat::RestPat(_)))
+            }) {
                 return Ok(());
             }
             append(
                 editor,
-                list.syntax(),
+                &list,
                 make::rest_pat().syntax().clone().into(),
-                None,
+                position.as_ref(),
             )
         })
     }
@@ -751,12 +759,7 @@ impl Selected<'_> {
                 };
                 editor.replace(node, replacement.syntax());
             } else if ast::IdentPat::can_cast(node.kind()) {
-                let parsed =
-                    fragment::expression(&format!("match () {{ {target} => () }}"), edition)?;
-                let pattern = fragment::one::<ast::MatchArm>(parsed.syntax())?
-                    .pat()
-                    .ok_or("arm has no pattern")?;
-                editor.replace(node, pattern.syntax());
+                replace_pattern(editor, node, fragment::pattern(target, edition)?);
             } else if let Some(call) = ast::MacroCall::cast(node.clone()) {
                 editor.replace(
                     call.path().ok_or("macro has no path")?.syntax(),
@@ -1370,6 +1373,49 @@ fn attributes(node: &SyntaxNode) -> impl Iterator<Item = SyntaxElement> {
         .take_while(|e| ast::AnyAttr::can_cast(e.kind()) || e.kind().is_trivia())
 }
 
+fn positional_pattern(node: &SyntaxNode) -> Option<SyntaxNode> {
+    matches!(
+        node.kind(),
+        SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::TUPLE_PAT | SyntaxKind::SLICE_PAT
+    )
+    .then(|| node.clone())
+}
+
+fn replace_pattern(editor: &SyntaxEditor, node: &SyntaxNode, mut pattern: ast::Pat) {
+    let parent = node.parent();
+    if matches!(pattern, ast::Pat::OrPat(_))
+        && parent.as_ref().is_some_and(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::PARAM
+                    | SyntaxKind::LET_STMT
+                    | SyntaxKind::IDENT_PAT
+                    | SyntaxKind::REF_PAT
+                    | SyntaxKind::BOX_PAT
+            )
+        })
+    {
+        pattern = make::paren_pat(pattern).into();
+    }
+    if let Some(field) = parent.and_then(ast::RecordPatField::cast)
+        && field.colon_token().is_none()
+        && let Some(name) = field.field_name()
+        && !matches!(&pattern, ast::Pat::IdentPat(p) if p.pat().is_none() && p.name().is_some_and(|n| n.text() == name.text()))
+    {
+        editor.replace_with_many(
+            node,
+            vec![
+                make::name_ref(&name.to_string()).syntax().clone().into(),
+                make::token(T![:]).into(),
+                whitespace(" "),
+                pattern.syntax().clone().into(),
+            ],
+        );
+    } else {
+        editor.replace(node, pattern.syntax());
+    }
+}
+
 fn replace_expression(editor: &SyntaxEditor, node: &SyntaxNode, expression: ast::Expr) {
     let attributes: Vec<_> = attributes(node).collect();
     let expression = if !attributes.is_empty()
@@ -1738,7 +1784,9 @@ fn append(
     let previous = &contents[first];
     let occupied = contents[..end]
         .iter()
-        .any(|element| element.as_node().is_some());
+        .rev()
+        .take_while(|e| !matches!(e.kind(), T!['('] | T!['{'] | T!['['] | T![<] | T![|]))
+        .any(|e| e.as_node().is_some());
     let comma = |element: &SyntaxElement| {
         element.kind() == T![,]
             || element
@@ -1770,7 +1818,7 @@ fn append(
         .filter(|indent| !indent.is_empty())
         .unwrap_or_else(|| format!("{}    ", fragment::indentation(list)));
     let next = contents.get(end).ok_or("list has no closing delimiter")?;
-    let closing = matches!(next.kind(), T!['}'] | T![')'] | T![>] | T![|]);
+    let closing = matches!(next.kind(), T!['}'] | T![')'] | T![']'] | T![>] | T![|]);
     let before = if multiline {
         format!("\n{indent}")
     } else if occupied

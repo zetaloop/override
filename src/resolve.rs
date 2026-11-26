@@ -172,30 +172,23 @@ fn tuple_pattern_bindings(
     field_count: usize,
 ) -> Result<Vec<(usize, ast::Pat)>> {
     let fields = fields.into_iter().collect::<Vec<_>>();
-    let rest = fields
+    let Some(rest) = fields
         .iter()
-        .position(|field| ast::RestPat::can_cast(field.syntax().kind()));
-    let explicit = fields.len() - usize::from(rest.is_some());
-    if explicit > field_count {
-        return Err("tuple pattern has more fields than its declaration".into());
-    }
-    let suffix = rest.map_or(0, |index| fields.len() - index - 1);
-    Ok(fields
-        .into_iter()
+        .position(|p| matches!(p, ast::Pat::RestPat(_)))
+    else {
+        return Ok(fields.into_iter().enumerate().collect());
+    };
+    let (head, tail) = fields.split_at(rest);
+    let tail = &tail[1..];
+    let start = field_count
+        .checked_sub(tail.len())
+        .filter(|s| *s >= head.len())
+        .ok_or("described fields overlap across `..`")?;
+    Ok(head
+        .iter()
+        .cloned()
         .enumerate()
-        .filter_map(|(position, field)| {
-            if rest == Some(position) {
-                return None;
-            }
-            let index = rest.map_or(position, |rest| {
-                if position < rest {
-                    position
-                } else {
-                    field_count - suffix + position - rest - 1
-                }
-            });
-            Some((index, field))
-        })
+        .chain((start..).zip(tail.iter().cloned()))
         .collect())
 }
 
@@ -833,7 +826,13 @@ fn call_declaration(
         return Ok(*declaration.clone());
     }
     let mut reference = location.clone();
-    let mut name = call_name(&location.node).ok_or("selection requires a named call")?;
+    let mut name = call_name(&location.node)
+        .or_else(|| {
+            ast::TupleStructPat::cast(location.node.clone())?
+                .path()
+                .map(|p| path_name(&p))
+        })
+        .ok_or("selection requires a named call or constructor")?;
     let definitions = declarations(source)
         .into_iter()
         .map(|(_, at)| at)
@@ -1040,6 +1039,7 @@ pub(crate) fn argument(
                 .ok_or("call has no arguments")?
                 .args(),
         )
+        .map(|expr| expr.syntax().clone())
         .collect::<Vec<_>>();
     let selected = params
         .iter()
@@ -1062,7 +1062,7 @@ pub(crate) fn argument(
         &declaration,
         location,
     )?
-    .map(|i| location.at(arguments[i].syntax().clone())))
+    .map(|i| location.at(arguments[i].clone())))
 }
 
 fn nominal_types(source: &Source, usage: &Location, text: &str) -> Vec<Location> {
@@ -1192,74 +1192,38 @@ fn references_type(source: &Source, usage: &Location, name: &str, target: &Locat
 
 pub(crate) fn fields(source: &Source, location: &Location, name: &str) -> Result<Vec<Location>> {
     fragment::name(name, source.edition)?;
-    if let Some(arguments) = arguments(&location.node) {
-        if ast::MethodCallExpr::can_cast(location.node.kind()) {
-            return Ok(Vec::new());
-        }
-        let declaration = call_declaration(source, location, callable)?;
-        let Some(list) = declaration
-            .node
-            .children()
-            .find_map(ast::TupleFieldList::cast)
-        else {
-            return Ok(Vec::new());
-        };
-        let members = list.fields().collect::<Vec<_>>();
-        let arguments = arguments.args().collect::<Vec<_>>();
-        if arguments.len() != members.len() {
-            return Err("constructor and declaration have different field counts".into());
-        }
-        return fields(source, &declaration, name)?
-            .into_iter()
-            .map(|field| {
-                let position = members
-                    .iter()
-                    .position(|member| member.syntax() == &field.node)
-                    .ok_or("selected member does not belong to the constructor")?;
-                Ok(location.at(arguments[position].syntax().clone()))
-            })
-            .collect();
-    }
-    let Some(list) = location
-        .node
-        .children()
-        .find(|node| {
-            matches!(
-                node.kind(),
-                SyntaxKind::RECORD_FIELD_LIST
-                    | SyntaxKind::RECORD_EXPR_FIELD_LIST
-                    | SyntaxKind::TUPLE_FIELD_LIST
-            )
-        })
-        .or_else(|| {
-            ast::TypeAlias::cast(location.node.clone())
-                .and_then(|alias| alias.ty())
-                .filter(|ty| ast::TupleType::can_cast(ty.syntax().kind()))
-                .map(|ty| ty.syntax().clone())
-        })
+    let constructor = matches!(
+        location.node.kind(),
+        SyntaxKind::CALL_EXPR | SyntaxKind::TUPLE_STRUCT_PAT
+    );
+    let owner = if constructor {
+        &call_declaration(source, location, callable)?
+    } else {
+        location
+    };
+    let Some(list) = crate::select::field_list(&owner.node)
+        .filter(|l| !constructor || ast::TupleFieldList::can_cast(l.kind()))
     else {
         return Ok(Vec::new());
     };
+    let refers = |at: &Location, path: &str| references_type(source, at, path, owner);
     if matches!(
         list.kind(),
-        SyntaxKind::RECORD_FIELD_LIST | SyntaxKind::RECORD_EXPR_FIELD_LIST
+        SyntaxKind::RECORD_FIELD_LIST
+            | SyntaxKind::RECORD_EXPR_FIELD_LIST
+            | SyntaxKind::RECORD_PAT_FIELD_LIST
     ) {
         let mut names = vec![name.to_owned()];
         for usage in source.roots() {
             if let Some(pattern) = ast::RecordPat::cast(usage.node.clone())
-                && pattern.path().is_some_and(|path| {
-                    references_type(source, &usage, &path_name(&path), location)
-                })
-                && let Some(fields) = pattern
-                    .syntax()
-                    .children()
-                    .find_map(ast::RecordPatFieldList::cast)
+                && pattern
+                    .path()
+                    .is_some_and(|path| refers(&usage, &path_name(&path)))
+                && let Some(fields) = pattern.record_pat_field_list()
             {
                 for field in fields.fields() {
                     if field
-                        .syntax()
-                        .children()
-                        .find_map(ast::Pat::cast)
+                        .pat()
                         .is_some_and(|pattern| binding_name(pattern, name))
                         && let Some(field) = field.name_ref()
                     {
@@ -1271,30 +1235,30 @@ pub(crate) fn fields(source: &Source, location: &Location, name: &str) -> Result
         return Ok(list
             .children()
             .filter(|field| {
-                field
-                    .children()
-                    .find_map(ast::Name::cast)
-                    .is_some_and(|field| names.iter().any(|name| field.text() == name))
-                    || ast::RecordExprField::cast(field.clone())
-                        .and_then(|field| field.field_name())
-                        .is_some_and(|field| names.iter().any(|name| field.text() == name))
+                let member = ra_ap_syntax::match_ast! {match field {
+                    ast::RecordField(f) => f.name().map(|n|n.to_string()),
+                    ast::RecordExprField(f) => f.field_name().map(|n|n.to_string()),
+                    ast::RecordPatField(f) => f.field_name().map(|n|n.to_string()),
+                    _ => None,
+                }};
+                member.is_some_and(|n| names.iter().any(|name| ident(name) == ident(&n)))
             })
             .map(|field| location.at(field))
             .collect());
     }
-    let field_count = list
+    let fields: Vec<_> = list
         .children()
-        .filter(|node| ast::TupleField::can_cast(node.kind()) || ast::Type::can_cast(node.kind()))
-        .count();
+        .filter(|n| ast::TupleField::can_cast(n.kind()) || ast::Type::can_cast(n.kind()))
+        .collect();
     let mut positions = HashSet::new();
     for (_, usage) in declarations(source) {
         if let Some(pattern) = ast::TupleStructPat::cast(usage.node.clone())
             && usage.node == usage.root
             && pattern
                 .path()
-                .is_some_and(|path| references_type(source, &usage, &path_name(&path), location))
+                .is_some_and(|path| refers(&usage, &path_name(&path)))
         {
-            for (index, field) in tuple_pattern_bindings(pattern.fields(), field_count)? {
+            for (index, field) in tuple_pattern_bindings(pattern.fields(), fields.len())? {
                 if binding_name(field, name) {
                     positions.insert(index);
                 }
@@ -1309,9 +1273,7 @@ pub(crate) fn fields(source: &Source, location: &Location, name: &str) -> Result
                 .into_iter()
                 .find_map(ast::Impl::cast)
                 .and_then(|implementation| implementation.self_ty())
-                .is_some_and(|ty| {
-                    references_type(source, &usage, &fragment::spelling(ty.syntax()), location)
-                })
+                .is_some_and(|ty| refers(&usage, &fragment::spelling(ty.syntax())))
         {
             let mut next = function.body().map(ast::Expr::BlockExpr);
             while let Some(expr) = next {
@@ -1350,22 +1312,28 @@ pub(crate) fn fields(source: &Source, location: &Location, name: &str) -> Result
             }
         }
     }
-    let fields = list
-        .children()
-        .filter(|node| ast::TupleField::can_cast(node.kind()) || ast::Type::can_cast(node.kind()))
-        .collect::<Vec<_>>();
-    let mut positions = positions.into_iter().collect::<Vec<_>>();
-    positions.sort_unstable();
-    positions
-        .into_iter()
-        .map(|index| {
-            fields
-                .get(index)
-                .cloned()
-                .map(|node| location.at(node))
-                .ok_or_else(|| "binding refers to a missing tuple field".into())
-        })
-        .collect()
+    let members: Option<Vec<_>> = ast::TupleStructPat::cast(location.node.clone())
+        .map(|p| p.fields().map(|p| p.syntax().clone()).collect())
+        .or_else(|| {
+            arguments(&location.node).map(|args| args.args().map(|e| e.syntax().clone()).collect())
+        });
+    let mut found = Vec::new();
+    for (i, field) in fields
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| positions.contains(i))
+    {
+        if let Some(members) = &members {
+            if let Some(j) =
+                parameters::corresponding(&fields, members, &[i], source, owner, location)?
+            {
+                found.push(location.at(members[j].clone()));
+            }
+        } else {
+            found.push(location.at(field.clone()));
+        }
+    }
+    Ok(found)
 }
 
 fn binding_name(pattern: ast::Pat, name: &str) -> bool {
