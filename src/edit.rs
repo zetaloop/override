@@ -30,8 +30,45 @@ impl Selected<'_> {
 
     pub fn rename(self, name: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
+            if let Some(tree) = ast::UseTree::cast(node.clone()) {
+                let parsed = fragment::file(&format!("use item as {name};"), edition)?;
+                let rename = fragment::one::<ast::Rename>(&parsed)?;
+                if let Some(old) = tree.rename() {
+                    editor.replace(
+                        old.syntax().last_token().unwrap(),
+                        rename.syntax().last_token().unwrap(),
+                    );
+                } else {
+                    editor.insert_all(
+                        Position::last_child_of(node),
+                        vec![whitespace(" "), rename.syntax().clone().into()],
+                    );
+                }
+                return Ok(());
+            }
+            if let Some(old) = ast::LifetimeParam::cast(node.clone()).and_then(|p| p.lifetime()) {
+                let signature = fragment::signature(&format!("fn f<{name}>()"), edition)?;
+                let new = fragment::one::<ast::Lifetime>(signature.syntax())?;
+                editor.replace(old.syntax(), new.syntax());
+                return Ok(());
+            }
             let new = fragment::name(name, edition)?;
-            if let Some(binding) = ast::IdentPat::cast(node.clone()) {
+            if ast::RecordPatField::can_cast(node.kind())
+                || ast::RecordExprField::can_cast(node.kind())
+            {
+                if let Some(old) = node.children().find_map(ast::NameRef::cast) {
+                    editor.replace(old.syntax(), make::name_ref(new.text()).syntax());
+                } else if let Some(value) = node
+                    .children()
+                    .find(|n| ast::Expr::can_cast(n.kind()) || ast::Pat::can_cast(n.kind()))
+                {
+                    write_field(editor, &value, new.text(), value.clone());
+                }
+                return Ok(());
+            }
+            if let Some(binding) = ast::IdentPat::cast(node.clone()).or_else(|| {
+                ast::IdentPat::cast(ast::Param::cast(node.clone())?.pat()?.syntax().clone())
+            }) {
                 let (edit, pat) = SyntaxEditor::with_ast_node(&binding);
                 edit.replace(
                     pat.name().ok_or("missing binding name")?.syntax(),
@@ -39,20 +76,9 @@ impl Selected<'_> {
                 );
                 replace_pattern(
                     editor,
-                    node,
+                    binding.syntax(),
                     ast::Pat::cast(edit.finish().new_root().clone()).unwrap(),
                 );
-            } else if let Some(tree) = ast::UseTree::cast(node.clone()) {
-                if let Some(old) = tree.rename().and_then(|rename| rename.name()) {
-                    editor.replace(old.syntax(), new.syntax());
-                } else {
-                    let parsed = fragment::file(&format!("use item as {new};"), edition)?;
-                    let rename = fragment::one::<ast::Rename>(&parsed)?;
-                    editor.insert_all(
-                        Position::last_child_of(node),
-                        vec![whitespace(" "), rename.syntax().clone().into()],
-                    );
-                }
             } else {
                 let old = node
                     .children()
@@ -1375,15 +1401,7 @@ fn replace_pattern(editor: &SyntaxEditor, node: &SyntaxNode, mut pattern: ast::P
         && let Some(name) = field.field_name()
         && !matches!(&pattern, ast::Pat::IdentPat(p) if p.pat().is_none() && p.name().is_some_and(|n| n.text() == name.text()))
     {
-        editor.replace_with_many(
-            node,
-            vec![
-                make::name_ref(&name.to_string()).syntax().clone().into(),
-                make::token(T![:]).into(),
-                whitespace(" "),
-                pattern.syntax().clone().into(),
-            ],
-        );
+        write_field(editor, node, name.text(), pattern.syntax().clone());
     } else {
         editor.replace(node, pattern.syntax());
     }
@@ -1416,15 +1434,7 @@ fn replace_expression(editor: &SyntaxEditor, node: &SyntaxNode, expression: ast:
         && field.colon_token().is_none()
         && let Some(name) = field.field_name()
     {
-        editor.replace_with_many(
-            node,
-            vec![
-                make::name_ref(name.text()).syntax().clone().into(),
-                make::token(T![:]).into(),
-                whitespace(" "),
-                replacement.into(),
-            ],
-        );
+        write_field(editor, node, name.text(), replacement);
         return;
     }
     if let Some(separator) = separator(node, &expression) {
@@ -1432,6 +1442,18 @@ fn replace_expression(editor: &SyntaxEditor, node: &SyntaxNode, expression: ast:
     } else {
         editor.replace(node, replacement);
     }
+}
+
+fn write_field(editor: &SyntaxEditor, node: &SyntaxNode, name: &str, value: SyntaxNode) {
+    editor.replace_with_many(
+        node,
+        vec![
+            make::name_ref(name).syntax().clone().into(),
+            make::token(T![:]).into(),
+            whitespace(" "),
+            value.into(),
+        ],
+    );
 }
 
 fn separator(node: &SyntaxNode, expression: &ast::Expr) -> Option<ra_ap_syntax::SyntaxToken> {
