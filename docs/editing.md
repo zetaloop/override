@@ -23,7 +23,7 @@ Each step searches within the results of the previous one. `item`, `call` and `a
 | `import("std::io::Write")` | An import path |
 | `record("State")` | A record construction |
 | `pattern("Command::Repeat")`, `pattern("[first, ..]")` | A destructuring pattern by constructor path, or an exact pattern |
-| `arm("Command::Print")` | A match arm for a named pattern |
+| `arm("Command::Print")`, `arm("Some(x) if x > 0")` | A match arm by pattern, optionally including its guard |
 | `binding("message")` | A binding in a pattern |
 | `for_loop()`, `while_loop()`, `loop_expr()` | A loop |
 | `if_expr()`, `match_expr()`, `closure()` | A conditional, match or closure |
@@ -38,7 +38,7 @@ item("dispatch").generic("T")
 item("dispatch").attribute("inline")
 ```
 
-`attribute` takes an attribute path, such as `"inline"`, or the full attribute contents, such as `"cfg(feature = \"active\")"`. `body()` selects the body of a function, closure, loop or match arm. `condition()` selects an `if` or `while` condition, or a `for` iterable.
+`attribute` takes an attribute path, such as `"inline"`, or the full attribute contents, such as `"cfg(feature = \"active\")"`. `body()` selects the body of a function, closure, loop or match arm. `condition()` selects an `if` or `while` condition, a `for` iterable or a match guard's condition.
 
 ### Narrowing a query
 
@@ -193,7 +193,7 @@ source.select(item("LIMIT"))?.set_value("64")?;
 source.select(item("run").while_loop())?.set_condition("self.ready()")?;
 ```
 
-`set_value` replaces a selected expression, or the value of a record field initializer, constant, static or enum discriminant. Selecting a condition with `condition()` and replacing it with `set_value` has the same effect as `set_condition` on the enclosing `if`, `while` or `for`.
+`set_value` replaces an expression or sets an initializer, including a local binding's value, a constant parameter's default and an enum discriminant. Selecting a condition with `condition()` and replacing it with `set_value` has the same effect as `set_condition` on its owner.
 
 Use `value()` to select an existing initializer or discriminant as an expression. For example, `.field("workspaces").value()` followed by `.wrap("Arc::new(_)")` wraps the original field value, including when the initializer uses field shorthand.
 

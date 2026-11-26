@@ -18,13 +18,7 @@ pub struct Selector {
 #[derive(Clone, Debug)]
 enum Step {
     Find(Matcher),
-    Field(String),
-    Parameter(String),
-    Argument(Parameter),
-    Attribute(String),
-    Body,
-    Value,
-    Condition,
+    Part(Part),
     Region(Boundary, Boundary),
     Has(Selector),
     And(Selector),
@@ -39,6 +33,17 @@ enum Step {
 }
 
 #[derive(Clone, Debug)]
+enum Part {
+    Field(String),
+    Parameter(String),
+    Argument(Parameter),
+    Attribute(String),
+    Body,
+    Value,
+    Condition,
+}
+
+#[derive(Clone, Debug)]
 enum Matcher {
     Item(String),
     Import(String),
@@ -46,7 +51,7 @@ enum Matcher {
     Call(String),
     Record(String),
     Pattern(String),
-    Arm(String),
+    Arm(String, Option<ast::MatchGuard>),
     Binding(String),
     Macro(String),
     Variant(String),
@@ -119,7 +124,7 @@ impl Selector {
         self.find(Matcher::Pattern(name.to_owned()))
     }
     pub fn arm(self, variant: &str) -> Self {
-        self.find(Matcher::Arm(variant.to_owned()))
+        self.find(Matcher::Arm(variant.to_owned(), None))
     }
     pub fn binding(self, name: &str) -> Self {
         self.find(Matcher::Binding(name.to_owned()))
@@ -128,7 +133,7 @@ impl Selector {
         self.find(Matcher::Macro(name.to_owned()))
     }
     pub fn attribute(self, name: &str) -> Self {
-        self.step(Step::Attribute(name.to_owned()))
+        self.step(Step::Part(Part::Attribute(name.to_owned())))
     }
     pub fn variant(self, name: &str) -> Self {
         self.find(Matcher::Variant(name.to_owned()))
@@ -155,22 +160,22 @@ impl Selector {
         self.find(Matcher::Kind(SyntaxKind::CLOSURE_EXPR))
     }
     pub fn field(self, name: &str) -> Self {
-        self.step(Step::Field(name.to_owned()))
+        self.step(Step::Part(Part::Field(name.to_owned())))
     }
     pub fn parameter(self, name: &str) -> Self {
-        self.step(Step::Parameter(name.to_owned()))
+        self.step(Step::Part(Part::Parameter(name.to_owned())))
     }
     pub fn argument(self, parameter: impl Into<Parameter>) -> Self {
-        self.step(Step::Argument(parameter.into()))
+        self.step(Step::Part(Part::Argument(parameter.into())))
     }
     pub fn body(self) -> Self {
-        self.step(Step::Body)
+        self.step(Step::Part(Part::Body))
     }
     pub fn condition(self) -> Self {
-        self.step(Step::Condition)
+        self.step(Step::Part(Part::Condition))
     }
     pub fn value(self) -> Self {
-        self.step(Step::Value)
+        self.step(Step::Part(Part::Value))
     }
     pub fn region(self, start: Boundary, end: Boundary) -> Self {
         self.step(Step::Region(start, end))
@@ -235,100 +240,14 @@ impl Selector {
                             }
                         }
                     }
-                    Step::Field(name) if scope.region.is_none() => {
-                        next.extend(resolve::fields(source, scope, name)?)
-                    }
-                    Step::Parameter(name) => {
-                        if name != "self" {
-                            fragment::name(name, source.edition)?;
-                        }
-                        let Some(list) = scope
-                            .node
-                            .children()
-                            .find_map(ast::ParamList::cast)
-                            .filter(|_| scope.region.is_none())
-                        else {
-                            continue;
-                        };
-                        for parameter in list.params() {
-                            if parameter.pat().is_some_and(|pattern| {
-                                resolve::pattern_names(&pattern)
-                                    .iter()
-                                    .any(|binding| binding == name)
-                            }) {
-                                next.push(scope.at(parameter.syntax().clone()));
+                    Step::Part(part) => match &scope.region {
+                        Some(range) => {
+                            for n in range.iter().filter_map(|e| e.as_node()) {
+                                part.select(source, &scope.at(n.clone()), &mut next)?;
                             }
                         }
-                        if name == "self"
-                            && let Some(receiver) = list.self_param()
-                        {
-                            next.push(scope.at(receiver.syntax().clone()));
-                        }
-                    }
-                    Step::Argument(name)
-                        if scope.region.is_none() && arguments(&scope.node).is_some() =>
-                    {
-                        next.extend(resolve::argument(source, scope, name)?);
-                    }
-                    Step::Attribute(text) if scope.region.is_none() => {
-                        let name = fragment::path(text, source.edition)
-                            .ok()
-                            .map(|path| resolve::path_text(&path));
-                        let expected = if name.is_none() {
-                            let parsed =
-                                fragment::file(&format!("#[{text}] struct S;"), source.edition)?;
-                            Some(
-                                fragment::one::<ast::Attr>(&parsed)?
-                                    .meta()
-                                    .ok_or("attribute has no content")?,
-                            )
-                        } else {
-                            None
-                        };
-                        for attribute in scope.node.children().filter_map(ast::Attr::cast) {
-                            let Some(meta) = attribute.meta() else {
-                                continue;
-                            };
-                            let matches = if let Some(name) = &name {
-                                meta.simple_name().is_some_and(|actual| actual == *name)
-                                    || meta
-                                        .path()
-                                        .is_some_and(|path| resolve::matches_path(&path, name))
-                            } else {
-                                expected.as_ref().is_some_and(|expected| {
-                                    fragment::equivalent(meta.syntax(), expected.syntax())
-                                })
-                            };
-                            if matches {
-                                next.push(scope.at(attribute.syntax().clone()));
-                            }
-                        }
-                    }
-                    Step::Body if scope.region.is_none() => {
-                        next.extend(body(&scope.node).map(|node| scope.at(node)));
-                    }
-                    Step::Value if scope.region.is_none() => {
-                        next.extend(value(&scope.node).map(|expr| scope.at(expr.syntax().clone())));
-                    }
-                    Step::Condition if scope.region.is_none() => {
-                        let condition = ast::IfExpr::cast(scope.node.clone())
-                            .and_then(|node| node.condition())
-                            .or_else(|| {
-                                ast::WhileExpr::cast(scope.node.clone())
-                                    .and_then(|node| node.condition())
-                            })
-                            .or_else(|| {
-                                ast::ForExpr::cast(scope.node.clone())
-                                    .and_then(|node| node.iterable())
-                            });
-                        next.extend(condition.map(|expr| scope.at(expr.syntax().clone())));
-                    }
-                    Step::Argument(_)
-                    | Step::Body
-                    | Step::Value
-                    | Step::Condition
-                    | Step::Field(_)
-                    | Step::Attribute(_) => {}
+                        None => part.select(source, scope, &mut next)?,
+                    },
                     Step::Region(start, end) => {
                         next.push(region::select(source, scope, start, end)?);
                     }
@@ -398,7 +317,9 @@ impl Selector {
                     }
                     Step::Type(text) => {
                         let expected = fragment::ty(text, source.edition)?;
-                        if resolve::node_type(&scope.node)
+                        if scope
+                            .object()
+                            .and_then(resolve::node_type)
                             .is_some_and(|ty| resolve::types_equal(source, scope, &ty, &expected))
                         {
                             next.push(scope.clone());
@@ -428,14 +349,13 @@ impl Selector {
                     }
                     Step::Declaration(declaration) => {
                         if scope.symbol.is_none()
-                            && !matches!(
-                                scope.node.kind(),
-                                SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR
-                            )
+                            && !scope.object().is_some_and(|n| arguments(n).is_some())
                         {
                             continue;
                         }
-                        let mut location = scope.clone();
+                        let mut location = scope
+                            .object()
+                            .map_or_else(|| scope.clone(), |node| scope.at(node.clone()));
                         location.declaration = Some(Box::new(declaration.location.clone()));
                         next.push(location);
                     }
@@ -449,6 +369,69 @@ impl Selector {
             }
         }
         Ok(current)
+    }
+}
+
+impl Part {
+    fn select(&self, source: &Source, scope: &Location, out: &mut Vec<Location>) -> Result<()> {
+        if let Some(expr) = ast::ExprStmt::cast(scope.node.clone()).and_then(|s| s.expr()) {
+            return self.select(source, &scope.at(expr.syntax().clone()), out);
+        }
+        let node = &scope.node;
+        match self {
+            Self::Body => out.extend(body(node).map(|n| scope.at(n))),
+            Self::Value => out.extend(value(node).map(|e| scope.at(e.syntax().clone()))),
+            Self::Condition => out.extend(condition(node).map(|e| scope.at(e.syntax().clone()))),
+            Self::Field(name) => out.extend(resolve::fields(source, scope, name)?),
+            Self::Argument(name) => {
+                if arguments(node).is_some() {
+                    out.extend(resolve::argument(source, scope, name)?);
+                }
+            }
+            Self::Parameter(name) => {
+                if let Some(list) = node.children().find_map(ast::ParamList::cast) {
+                    for p in list.params() {
+                        if p.pat().is_some_and(|pat| {
+                            resolve::pattern_names(&pat)
+                                .iter()
+                                .any(|n| resolve::ident(n) == resolve::ident(name))
+                        }) {
+                            out.push(scope.at(p.syntax().clone()));
+                        }
+                    }
+                    if name == "self"
+                        && let Some(p) = list.self_param()
+                    {
+                        out.push(scope.at(p.syntax().clone()));
+                    }
+                }
+            }
+            Self::Attribute(text) => {
+                let path = fragment::path(text, source.edition)
+                    .ok()
+                    .map(|p| resolve::path_text(&p));
+                let expected = if path.is_none() {
+                    let parsed = fragment::file(&format!("#[{text}] struct S;"), source.edition)?;
+                    fragment::one::<ast::Attr>(&parsed)?.meta()
+                } else {
+                    None
+                };
+                for attr in node.children().filter_map(ast::Attr::cast) {
+                    if attr.meta().is_some_and(|m| {
+                        expected
+                            .as_ref()
+                            .is_some_and(|e| fragment::equivalent(m.syntax(), e.syntax()))
+                            || path.as_ref().is_some_and(|name| {
+                                m.simple_name().is_some_and(|s| s == *name)
+                                    || m.path().is_some_and(|p| resolve::matches_path(&p, name))
+                            })
+                    }) {
+                        out.push(scope.at(attr.syntax().clone()));
+                    }
+                }
+            }
+        };
+        Ok(())
     }
 }
 
@@ -469,13 +452,9 @@ impl Matcher {
             Self::Implementation(ty) => {
                 *ty = fragment::spelling(fragment::ty(ty, edition)?.syntax())
             }
-            Self::Arm(pattern) => {
-                let parsed =
-                    fragment::expression(&format!("match () {{ {pattern} => () }}"), edition)?;
-                let arm = fragment::one::<ast::MatchArm>(parsed.syntax())?;
-                if arm.guard().is_some() {
-                    return Err("an arm query requires a pattern".into());
-                }
+            Self::Arm(pattern, guard) => {
+                let arm = fragment::arm(&format!("{pattern} => ()"), edition)?;
+                *guard = arm.guard();
                 *pattern = fragment::spelling(arm.pat().ok_or("arm has no pattern")?.syntax());
             }
             Self::Binding(name) | Self::Variant(name) => {
@@ -526,7 +505,13 @@ impl Matcher {
                     }
                     .is_some_and(|p| resolve::matches_path(&p, expected))
             }),
-            Self::Arm(expected) => ast::MatchArm::cast(node.clone())
+            Self::Arm(expected, guard) => ast::MatchArm::cast(node.clone())
+                .filter(|a| {
+                    guard.as_ref().is_none_or(|g| {
+                        a.guard()
+                            .is_some_and(|actual| fragment::equivalent(actual.syntax(), g.syntax()))
+                    })
+                })
                 .and_then(|arm| arm.pat())
                 .is_some_and(|pattern| {
                     fragment::spelling(pattern.syntax()) == *expected
@@ -578,11 +563,27 @@ pub(crate) fn body(node: &ra_ap_syntax::SyntaxNode) -> Option<ra_ap_syntax::Synt
 
 pub(crate) fn value(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::Expr> {
     ra_ap_syntax::match_ast! {
-        match node {
+        match (resolve::binding_owner(node)) {
             ast::RecordExprField(field) => field.expr(),
+            ast::ExprStmt(stmt) => stmt.expr(),
+            ast::LetStmt(stmt) => stmt.initializer(),
             ast::Const(item) => item.body(),
             ast::Static(item) => item.body(),
+            ast::ConstParam(param) => param.default_val()?.expr(),
             ast::Variant(variant) => variant.const_arg()?.expr(),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn condition(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::Expr> {
+    ra_ap_syntax::match_ast! {
+        match node {
+            ast::IfExpr(it) => it.condition(),
+            ast::WhileExpr(it) => it.condition(),
+            ast::ForExpr(it) => it.iterable(),
+            ast::MatchArm(it) => it.guard()?.condition(),
+            ast::MatchGuard(it) => it.condition(),
             _ => None,
         }
     }
@@ -595,6 +596,16 @@ pub(crate) fn arguments(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::ArgList>
 }
 
 pub(crate) fn field_list(node: &ra_ap_syntax::SyntaxNode) -> Option<ra_ap_syntax::SyntaxNode> {
+    if matches!(
+        node.kind(),
+        SyntaxKind::TUPLE_STRUCT_PAT
+            | SyntaxKind::TUPLE_PAT
+            | SyntaxKind::SLICE_PAT
+            | SyntaxKind::TUPLE_TYPE
+            | SyntaxKind::TUPLE_EXPR
+    ) {
+        return Some(node.clone());
+    }
     node.children()
         .find(|n| {
             ast::FieldList::can_cast(n.kind())

@@ -125,11 +125,20 @@ pub(crate) fn binding(text: &str, edition: Edition) -> Result<ast::IdentPat> {
 }
 
 pub(crate) fn pattern(text: &str, edition: Edition) -> Result<ast::Pat> {
-    let parsed = expression(&format!("match () {{ {text} => () }}"), edition)?;
-    let arm = one::<ast::MatchArm>(parsed.syntax())?;
+    let arm = arm(&format!("{text} => ()"), edition)?;
     arm.pat()
         .filter(|_| arm.guard().is_none())
         .ok_or_else(|| "expected a pattern".into())
+}
+
+pub(crate) fn arm(text: &str, edition: Edition) -> Result<ast::MatchArm> {
+    one(expression(&format!("match () {{ {text} }}"), edition)?.syntax())
+}
+
+pub(crate) fn guard(text: &str, edition: Edition) -> Result<ast::MatchGuard> {
+    arm(&format!("_ if {text} => ()"), edition)?
+        .guard()
+        .ok_or_else(|| "expected a match guard".into())
 }
 
 pub(crate) fn path(text: &str, edition: Edition) -> Result<ast::Path> {

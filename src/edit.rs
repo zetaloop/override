@@ -177,12 +177,13 @@ impl Selected<'_> {
                     .ok_or("expected one field")?;
                 Ok((list, field))
             };
-            if let Some(list) = crate::select::field_list(node).or_else(|| positional_pattern(node))
-            {
+            if let Some(list) = crate::select::field_list(node) {
                 let field = if ast::Pat::can_cast(list.kind()) {
                     fragment::pattern(declaration, edition)?.syntax().clone()
                 } else if ast::TupleType::can_cast(list.kind()) {
                     fragment::ty(declaration, edition)?.syntax().clone()
+                } else if ast::TupleExpr::can_cast(list.kind()) {
+                    fragment::expression(declaration, edition)?.syntax().clone()
                 } else {
                     parse(list.kind())?.1
                 };
@@ -222,10 +223,8 @@ impl Selected<'_> {
     pub fn add_rest(mut self) -> Result<()> {
         let position = self.insertion()?;
         self.edit(|editor, node, _| {
-            let list = ast::RecordPat::cast(node.clone())
-                .and_then(|p| p.record_pat_field_list())
-                .map(|l| l.syntax().clone())
-                .or_else(|| positional_pattern(node))
+            let list = ast::Pat::cast(node.clone())
+                .and_then(|p| crate::select::field_list(p.syntax()))
                 .ok_or("selected pattern has no members")?;
             if list.children().any(|n| {
                 ast::RestPat::can_cast(n.kind())
@@ -265,11 +264,7 @@ impl Selected<'_> {
 
     pub fn add_arm(mut self, declaration: &str) -> Result<()> {
         let mut position = self.insertion()?;
-        let parsed = fragment::expression(
-            &format!("match () {{ {declaration} }}"),
-            self.source.edition,
-        )?;
-        let arm = fragment::one::<ast::MatchArm>(parsed.syntax())?;
+        let arm = fragment::arm(declaration, self.source.edition)?;
         if position.is_none()
             && (arm.guard().is_some()
                 || !arm.pat().is_some_and(|pattern| {
@@ -537,34 +532,74 @@ impl Selected<'_> {
 
     pub fn set_value(self, value: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
-            let expression = fragment::expression(value, edition)?;
-            if ast::Expr::can_cast(node.kind()) {
-                replace_expression(editor, node, expression);
-                return Ok(());
+            let owner = resolve::binding_owner(node);
+            let old = ast::Expr::cast(node.clone()).or_else(|| crate::select::value(&owner));
+            let mut expression =
+                if old
+                    .as_ref()
+                    .and_then(|e| e.syntax().parent())
+                    .is_some_and(|p| {
+                        !ast::ForExpr::can_cast(p.kind()) && crate::select::condition(&p) == old
+                    })
+                {
+                    fragment::guard(value, edition)?
+                        .condition()
+                        .ok_or("guard has no condition")?
+                } else {
+                    fragment::expression(value, edition)?
+                };
+            if (ast::ConstParam::can_cast(owner.kind())
+                || old
+                    .as_ref()
+                    .and_then(|e| e.syntax().parent())
+                    .is_some_and(|p| {
+                        ast::ConstArg::can_cast(p.kind())
+                            && p.parent()
+                                .is_some_and(|n| ast::ConstParam::can_cast(n.kind()))
+                    }))
+                && match &expression {
+                    ast::Expr::Literal(_) => false,
+                    ast::Expr::BlockExpr(b) => b.modifier().is_some(),
+                    ast::Expr::PathExpr(p) => {
+                        p.path().is_none_or(|p| p.as_single_name_ref().is_none())
+                    }
+                    ast::Expr::PrefixExpr(p) => {
+                        p.op_kind() != Some(ast::UnaryOp::Neg)
+                            || !matches!(p.expr(), Some(ast::Expr::Literal(_)))
+                    }
+                    _ => true,
+                }
+            {
+                expression = make::block_expr(std::iter::empty(), Some(expression)).into();
             }
-            if let Some(old) = crate::select::value(node) {
+            if let Some(old) = old {
                 replace_expression(editor, old.syntax(), expression);
                 return Ok(());
             }
-            let expression = fragment::indent(expression.syntax(), &fragment::indentation(node));
-            if matches!(
-                node.kind(),
-                SyntaxKind::CONST | SyntaxKind::STATIC | SyntaxKind::VARIANT
-            ) {
-                let elements = vec![
+            let expr = fragment::indent(expression.syntax(), &fragment::indentation(&owner));
+            let init = match owner.kind() {
+                SyntaxKind::CONST | SyntaxKind::STATIC | SyntaxKind::LET_STMT => expr,
+                SyntaxKind::VARIANT | SyntaxKind::CONST_PARAM => fragment::one::<ast::ConstArg>(
+                    &fragment::file(&format!("enum E {{ V = {expr} }}"), edition)?,
+                )?
+                .syntax()
+                .clone(),
+                _ => return Err("selected object has no initializer".into()),
+            };
+            let pos = owner
+                .last_token()
+                .filter(|t| t.kind() == T![;])
+                .map_or_else(|| Position::last_child_of(&owner), Position::before);
+            editor.insert_all(
+                pos,
+                vec![
                     whitespace(" "),
                     make::token(T![=]).into(),
                     whitespace(" "),
-                    expression.clone().into(),
-                ];
-                if let Some(semicolon) = node.last_token().filter(|token| token.kind() == T![;]) {
-                    editor.insert_all(Position::before(semicolon), elements);
-                } else {
-                    editor.insert_all(Position::last_child_of(node), elements);
-                }
-                return Ok(());
-            }
-            Err("selected object has no named value slot".into())
+                    init.into(),
+                ],
+            );
+            Ok(())
         })
     }
 
@@ -584,17 +619,19 @@ impl Selected<'_> {
         })
     }
 
-    pub fn set_condition(self, condition: &str) -> Result<()> {
+    pub fn set_condition(mut self, condition: &str) -> Result<()> {
+        if let Some(expr) = self.location.object().and_then(crate::select::condition) {
+            self.location = self.location.at(expr.syntax().clone());
+            return self.set_value(condition);
+        }
         self.edit(|editor, node, edition| {
-            let old = ast::IfExpr::cast(node.clone())
-                .and_then(|node| node.condition())
-                .or_else(|| ast::WhileExpr::cast(node.clone()).and_then(|node| node.condition()))
-                .or_else(|| ast::ForExpr::cast(node.clone()).and_then(|node| node.iterable()))
+            let pattern = ast::MatchArm::cast(node.clone())
+                .and_then(|a| a.pat())
                 .ok_or("selected object has no condition")?;
-            replace_expression(
-                editor,
-                old.syntax(),
-                fragment::expression(condition, edition)?,
+            let guard = fragment::guard(condition, edition)?;
+            editor.insert_all(
+                Position::after(pattern.syntax()),
+                vec![whitespace(" "), guard.syntax().clone().into()],
             );
             Ok(())
         })
@@ -650,7 +687,10 @@ impl Selected<'_> {
                 }
             } else {
                 let statement = node.parent().filter(|p| {
-                    matches!(p.kind(), SyntaxKind::EXPR_STMT | SyntaxKind::CONST_ARG)
+                    matches!(
+                        p.kind(),
+                        SyntaxKind::EXPR_STMT | SyntaxKind::MATCH_GUARD | SyntaxKind::CONST_ARG
+                    )
                 });
                 remove_node(editor, statement.as_ref().unwrap_or(node));
             }
@@ -1372,14 +1412,6 @@ fn attributes(node: &SyntaxNode) -> impl Iterator<Item = SyntaxElement> {
         .take_while(|e| ast::AnyAttr::can_cast(e.kind()) || e.kind().is_trivia())
 }
 
-fn positional_pattern(node: &SyntaxNode) -> Option<SyntaxNode> {
-    matches!(
-        node.kind(),
-        SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::TUPLE_PAT | SyntaxKind::SLICE_PAT
-    )
-    .then(|| node.clone())
-}
-
 fn replace_pattern(editor: &SyntaxEditor, node: &SyntaxNode, mut pattern: ast::Pat) {
     let parent = node.parent();
     if matches!(pattern, ast::Pat::OrPat(_))
@@ -1473,6 +1505,13 @@ fn remove_node(editor: &SyntaxEditor, node: &SyntaxNode) {
     remove_range(editor, node.clone().into(), node.clone().into());
 }
 
+fn tuple(node: &SyntaxNode) -> bool {
+    matches!(
+        node.kind(),
+        SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_TYPE
+    )
+}
+
 fn leading_comment(node: &SyntaxNode) -> impl Iterator<Item = SyntaxElement> {
     let mut same_line = node
         .first_child_or_token()
@@ -1561,10 +1600,7 @@ fn remove_range(editor: &SyntaxEditor, mut first: SyntaxElement, mut last: Synta
             prefix.insert(0, whitespace(" "));
         }
     }
-    if matches!(
-        parent.kind(),
-        SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_TYPE
-    ) {
+    if tuple(&parent) {
         let mut remaining = parent.children().filter(|n| {
             !ast::AnyAttr::can_cast(n.kind()) && !selected.contains_range(n.text_range())
         });
@@ -1842,7 +1878,7 @@ fn append(
     let trailing = !comma(&element)
         && element.kind() != SyntaxKind::REST_PAT
         && !block_arm(&element)
-        && (multiline || !closing);
+        && (multiline || !closing || !occupied && tuple(list));
     let element = element
         .as_node()
         .map(|node| fragment::indent(node, &indent).into())
