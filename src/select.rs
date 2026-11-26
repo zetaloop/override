@@ -1,5 +1,5 @@
 use ra_ap_syntax::{
-    AstNode, SyntaxKind, ast,
+    AstNode, SyntaxKind, SyntaxNode, ast,
     ast::{HasArgList, HasLoopBody, HasName},
 };
 
@@ -228,17 +228,19 @@ impl Selector {
         for step in &self.steps {
             let mut next = Vec::new();
             for scope in &current {
+                let within = |query: &Selector| query.resolve(source, std::slice::from_ref(scope));
                 if scope.symbol.is_some() && !matches!(step, Step::Declaration(_)) {
                     return Err("a symbol must be the final object in a selector".into());
                 }
                 match step {
                     Step::Find(matcher) => {
                         let matcher = matcher.prepare(source.edition)?;
-                        for candidate in scope.descendants() {
-                            if matcher.matches(&candidate) {
-                                next.push(candidate);
-                            }
-                        }
+                        next.extend(
+                            scope
+                                .descendants()
+                                .into_iter()
+                                .filter(|n| matcher.matches(n)),
+                        );
                     }
                     Step::Part(part) => match &scope.region {
                         Some(range) => {
@@ -252,46 +254,35 @@ impl Selector {
                         next.push(region::select(source, scope, start, end)?);
                     }
                     Step::Has(query) => {
-                        if !query
-                            .resolve(source, std::slice::from_ref(scope))?
-                            .is_empty()
-                        {
+                        if !within(query)?.is_empty() {
                             next.push(scope.clone());
                         }
                     }
                     Step::And(query) | Step::Not(query) => {
-                        let matches = query
-                            .resolve(source, std::slice::from_ref(scope))?
-                            .iter()
-                            .any(|node| node.same(scope));
+                        let matches = within(query)?.iter().any(|node| node.same(scope));
                         if matches != matches!(step, Step::Not(_)) {
                             next.push(scope.clone());
                         }
                     }
                     Step::Or(left, right) => {
-                        next.extend(left.resolve(source, std::slice::from_ref(scope))?);
-                        next.extend(right.resolve(source, std::slice::from_ref(scope))?);
+                        next.extend(within(left)?);
+                        next.extend(within(right)?);
                     }
                     Step::Child(query) => {
-                        next.extend(
-                            query
-                                .resolve(source, std::slice::from_ref(scope))?
+                        next.extend(within(query)?.into_iter().filter(|node| {
+                            node.ancestors()
                                 .into_iter()
-                                .filter(|node| {
-                                    node.ancestors()
-                                        .into_iter()
-                                        .skip(1)
-                                        .find(|ancestor| {
-                                            ancestor == &scope.node
-                                                || (resolve::is_object(ancestor.kind())
-                                                    && !ast::MacroCall::can_cast(ancestor.kind())
-                                                    && scope.range().contains_range(
-                                                        node.at(ancestor.clone()).range(),
-                                                    ))
-                                        })
-                                        .is_some_and(|parent| parent == scope.node)
-                                }),
-                        );
+                                .skip(1)
+                                .find(|ancestor| {
+                                    ancestor == &scope.node
+                                        || (resolve::is_object(ancestor.kind())
+                                            && !ast::MacroCall::can_cast(ancestor.kind())
+                                            && scope
+                                                .range()
+                                                .contains_range(node.at(ancestor.clone()).range()))
+                                })
+                                .is_some_and(|parent| parent == scope.node)
+                        }));
                     }
                     Step::Trait(name) => {
                         let expected = fragment::ty(name, source.edition)?;
@@ -348,14 +339,13 @@ impl Selector {
                         next.push(location);
                     }
                     Step::Declaration(declaration) => {
-                        if scope.symbol.is_none()
-                            && !scope.object().is_some_and(|n| arguments(n).is_some())
-                        {
+                        let mut location = if scope.symbol.is_some() {
+                            scope.clone()
+                        } else if let Some(n) = scope.object().filter(|n| arguments(n).is_some()) {
+                            scope.at(n.clone())
+                        } else {
                             continue;
-                        }
-                        let mut location = scope
-                            .object()
-                            .map_or_else(|| scope.clone(), |node| scope.at(node.clone()));
+                        };
                         location.declaration = Some(Box::new(declaration.location.clone()));
                         next.push(location);
                     }
@@ -543,25 +533,18 @@ impl Matcher {
     }
 }
 
-pub(crate) fn body(node: &ra_ap_syntax::SyntaxNode) -> Option<ra_ap_syntax::SyntaxNode> {
-    if let Some(function) = ast::Fn::cast(node.clone()) {
-        function.body().map(|body| body.syntax().clone())
-    } else if let Some(for_loop) = ast::ForExpr::cast(node.clone()) {
-        for_loop.loop_body().map(|body| body.syntax().clone())
-    } else if let Some(while_loop) = ast::WhileExpr::cast(node.clone()) {
-        while_loop.loop_body().map(|body| body.syntax().clone())
-    } else if let Some(loop_expr) = ast::LoopExpr::cast(node.clone()) {
-        loop_expr.loop_body().map(|body| body.syntax().clone())
-    } else if let Some(closure) = ast::ClosureExpr::cast(node.clone()) {
-        closure.body().map(|body| body.syntax().clone())
-    } else {
-        ast::MatchArm::cast(node.clone())
-            .and_then(|arm| arm.expr())
-            .map(|body| body.syntax().clone())
-    }
+pub(crate) fn body(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let expr: ast::Expr = ra_ap_syntax::match_ast! {match node {
+        ast::Fn(f) => f.body()?.into(),
+        ast::AnyHasLoopBody(l) => l.loop_body()?.into(),
+        ast::ClosureExpr(c) => c.body()?,
+        ast::MatchArm(a) => a.expr()?,
+        _ => return None,
+    }};
+    Some(expr.syntax().clone())
 }
 
-pub(crate) fn value(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::Expr> {
+pub(crate) fn value(node: &SyntaxNode) -> Option<ast::Expr> {
     ra_ap_syntax::match_ast! {
         match (resolve::binding_owner(node)) {
             ast::RecordExprField(field) => field.expr(),
@@ -576,7 +559,7 @@ pub(crate) fn value(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::Expr> {
     }
 }
 
-pub(crate) fn condition(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::Expr> {
+pub(crate) fn condition(node: &SyntaxNode) -> Option<ast::Expr> {
     ra_ap_syntax::match_ast! {
         match node {
             ast::IfExpr(it) => it.condition(),
@@ -589,21 +572,24 @@ pub(crate) fn condition(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::Expr> {
     }
 }
 
-pub(crate) fn arguments(node: &ra_ap_syntax::SyntaxNode) -> Option<ast::ArgList> {
-    ast::CallExpr::cast(node.clone())
-        .and_then(|call| call.arg_list())
-        .or_else(|| ast::MethodCallExpr::cast(node.clone()).and_then(|call| call.arg_list()))
+pub(crate) fn arguments(node: &SyntaxNode) -> Option<ast::ArgList> {
+    ast::AnyHasArgList::cast(node.clone())?.arg_list()
 }
 
-pub(crate) fn field_list(node: &ra_ap_syntax::SyntaxNode) -> Option<ra_ap_syntax::SyntaxNode> {
-    if matches!(
+pub(crate) fn tuple(node: &SyntaxNode) -> bool {
+    matches!(
         node.kind(),
-        SyntaxKind::TUPLE_STRUCT_PAT
-            | SyntaxKind::TUPLE_PAT
-            | SyntaxKind::SLICE_PAT
-            | SyntaxKind::TUPLE_TYPE
-            | SyntaxKind::TUPLE_EXPR
-    ) {
+        SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_TYPE
+    )
+}
+
+pub(crate) fn field_list(node: &SyntaxNode) -> Option<SyntaxNode> {
+    if tuple(node)
+        || matches!(
+            node.kind(),
+            SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::SLICE_PAT
+        )
+    {
         return Some(node.clone());
     }
     node.children()
@@ -619,5 +605,20 @@ pub(crate) fn field_list(node: &ra_ap_syntax::SyntaxNode) -> Option<ra_ap_syntax
                 .ty()
                 .filter(|t| matches!(t, ast::Type::TupleType(_)))
                 .map(|t| t.syntax().clone())
+        })
+}
+
+pub(crate) fn item_list(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let body = body(node).unwrap_or_else(|| node.clone());
+    std::iter::once(body.clone())
+        .chain(body.children())
+        .find(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::SOURCE_FILE
+                    | SyntaxKind::ITEM_LIST
+                    | SyntaxKind::ASSOC_ITEM_LIST
+                    | SyntaxKind::STMT_LIST
+            )
         })
 }

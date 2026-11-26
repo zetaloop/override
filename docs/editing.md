@@ -224,7 +224,7 @@ source.select(root())?.add_use("use crate::support::Context;")?;
 source.select(root())?.mount_module("mod support", &support_path)?;
 ```
 
-`mount_module` adds a module declaration with a `#[path = ...]` attribute; `"pub mod support"` makes it public. New imports join the existing ones at the top, and items added to a block go before its final expression.
+`mount_module` adds a module declaration with a `#[path = ...]` attribute; `"pub mod support"` makes it public. By default, new imports join the existing ones at the top and block items go before the final expression. An explicit position after that expression makes it a statement.
 
 ## Redirecting symbols and calls
 

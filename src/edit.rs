@@ -893,7 +893,17 @@ impl Selected<'_> {
     }
 
     pub fn wrap(mut self, template: &str) -> Result<()> {
-        let region = self.location.region.take();
+        if let Some(expr) = self
+            .location
+            .object()
+            .and_then(|n| ast::ExprStmt::cast(n.clone())?.expr())
+        {
+            self.location = self.location.at(expr.syntax().clone());
+        }
+        let region = self.location.region.take().or_else(|| {
+            ast::LetStmt::can_cast(self.location.node.kind())
+                .then(|| vec![self.location.node.clone().into()])
+        });
         let location = &self.location;
         let edition = self.source.edition;
         let template = fragment::expression(template, edition)?;
@@ -1505,13 +1515,6 @@ fn remove_node(editor: &SyntaxEditor, node: &SyntaxNode) {
     remove_range(editor, node.clone().into(), node.clone().into());
 }
 
-fn tuple(node: &SyntaxNode) -> bool {
-    matches!(
-        node.kind(),
-        SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_TYPE
-    )
-}
-
 fn leading_comment(node: &SyntaxNode) -> impl Iterator<Item = SyntaxElement> {
     let mut same_line = node
         .first_child_or_token()
@@ -1573,9 +1576,7 @@ fn remove_range(editor: &SyntaxEditor, mut first: SyntaxElement, mut last: Synta
             editor.delete(element);
         }
     }
-    let closing = next.is_none_or(|element| {
-        matches!(element.kind(), T!['}'] | T![')'] | T![']'] | T![>] | T![|])
-    });
+    let closing = next.is_none_or(|e| region::closing(e.kind()));
     if closing {
         if let Some(space) = first.prev_sibling_or_token().filter(space) {
             first = space;
@@ -1600,7 +1601,7 @@ fn remove_range(editor: &SyntaxEditor, mut first: SyntaxElement, mut last: Synta
             prefix.insert(0, whitespace(" "));
         }
     }
-    if tuple(&parent) {
+    if crate::select::tuple(&parent) {
         let mut remaining = parent.children().filter(|n| {
             !ast::AnyAttr::can_cast(n.kind()) && !selected.contains_range(n.text_range())
         });
@@ -1635,70 +1636,19 @@ fn header(node: &SyntaxNode) -> Result<SyntaxElement> {
 }
 
 fn insertion(list: &SyntaxNode, (location, edge): &(Location, Edge)) -> Result<usize> {
-    let contents = list.children_with_tokens().collect::<Vec<_>>();
-    if matches!(edge, Edge::Start | Edge::End) {
-        if location.region.is_none()
-            && (location.node == *list
-                || list.parent().as_ref() == Some(&location.node)
-                || crate::select::body(&location.node)
-                    .is_some_and(|body| Some(body) == list.parent()))
-        {
-            return Ok(if matches!(edge, Edge::Start) {
-                contents
-                    .iter()
-                    .position(|element| {
-                        !element.kind().is_trivia()
-                            && !matches!(
-                                element.kind(),
-                                SyntaxKind::DOC_COMMENT
-                                    | SyntaxKind::SHEBANG
-                                    | T!['{']
-                                    | T!['(']
-                                    | T![<]
-                                    | T![|]
-                            )
-                            && !ast::AnyAttr::can_cast(element.kind())
-                    })
-                    .unwrap_or(contents.len())
-            } else {
-                ast::StmtList::cast(list.clone())
-                    .and_then(|list| list.tail_expr())
-                    .and_then(|tail| {
-                        contents
-                            .iter()
-                            .position(|element| element.as_node() == Some(tail.syntax()))
-                    })
-                    .unwrap_or_else(|| {
-                        contents.len()
-                            - usize::from(contents.last().is_some_and(|element| {
-                                matches!(element.kind(), T!['}'] | T![')'] | T![>] | T![|])
-                            }))
-                    })
-            });
-        }
-        return Err("insertion boundary does not belong to the member list".into());
+    let (container, offset) = edge.resolve(location, Some(list))?;
+    if container.node != *list {
+        return Err("insertion position is not between members of the selected object".into());
     }
-    let after = matches!(edge, Edge::After);
-    let element = if let Some(region) = &location.region {
-        if after { region.last() } else { region.first() }
-            .cloned()
-            .ok_or("empty insertion boundary")?
-    } else {
-        location.node.clone().into()
-    };
-    let index = contents
-        .iter()
-        .position(|candidate| candidate == &element)
-        .ok_or("insertion boundary is not a member of the selected object")?;
-    if !after {
-        return Ok(index);
-    }
-    Ok(contents
-        .iter()
-        .enumerate()
-        .skip(index + 1)
-        .find(|(_, element)| !element.kind().is_trivia() && element.kind() != T![,])
-        .map_or(contents.len(), |(index, _)| index))
+    let offset = offset - container.offset();
+    Ok(list
+        .children_with_tokens()
+        .take_while(|e| {
+            e.text_range().start() < offset
+                || matches!(edge, Edge::After | Edge::Start)
+                    && (e.kind().is_trivia() || e.kind() == T![,])
+        })
+        .count())
 }
 
 fn insert(
@@ -1710,7 +1660,7 @@ fn insert(
     separator: bool,
 ) {
     let contents = list.children_with_tokens().collect::<Vec<_>>();
-    let start = contents[..index]
+    let mut start = contents[..index]
         .iter()
         .rposition(|element| element.kind() != SyntaxKind::WHITESPACE)
         .map_or(0, |index| index + 1);
@@ -1718,27 +1668,23 @@ fn insert(
         .iter()
         .map(ToString::to_string)
         .collect::<String>();
-    let mut prefix = Vec::new();
-    if separator {
-        prefix.push(make::token(T![,]).into());
-    }
+    let mut prefix: Vec<_> = separator
+        .then(|| make::token(T![,]).into())
+        .into_iter()
+        .collect();
     if !space.contains('\n')
         && start > 0
         && let Some(node) = contents.get(index).and_then(SyntaxElement::as_node)
-        && node
-            .first_child_or_token()
-            .is_some_and(|element| element.kind() == SyntaxKind::COMMENT)
+        && let mut trivia = leading_comment(node).peekable()
+        && trivia.peek().is_some()
     {
         if !space.is_empty() {
             prefix.push(whitespace(&space));
         }
-        for element in node.children_with_tokens() {
+        for element in trivia {
             if element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n') {
                 space = element.to_string();
                 editor.delete(element);
-                break;
-            }
-            if !element.kind().is_trivia() {
                 break;
             }
             prefix.push(element.clone());
@@ -1764,6 +1710,17 @@ fn insert(
     prefix.append(&mut elements);
     if !after.is_empty() {
         prefix.push(whitespace(&after));
+    }
+    if let Some(tail) = ast::StmtList::cast(list.clone()).and_then(|l| l.tail_expr())
+        && tail.syntax().index() < start
+    {
+        let i = tail.syntax().index();
+        prefix.splice(
+            ..0,
+            std::iter::once(editor.make().expr_stmt(tail).syntax().clone().into())
+                .chain(contents[i + 1..start].iter().cloned()),
+        );
+        start = i;
     }
     if start < index {
         editor.replace_all(
@@ -1808,16 +1765,11 @@ fn append(
                     .ok_or("list has no delimiter")?,
             )
     };
-    let first = contents[..end]
+    let previous = contents[..end]
         .iter()
-        .rposition(|element| !element.kind().is_trivia())
+        .rfind(|e| !e.kind().is_trivia() && !ast::AnyAttr::can_cast(e.kind()))
         .ok_or("list has no opening delimiter")?;
-    let previous = &contents[first];
-    let occupied = contents[..end]
-        .iter()
-        .rev()
-        .take_while(|e| !matches!(e.kind(), T!['('] | T!['{'] | T!['['] | T![<] | T![|]))
-        .any(|e| e.as_node().is_some());
+    let occupied = !region::opening(previous.kind());
     let comma = |element: &SyntaxElement| {
         element.kind() == T![,]
             || element
@@ -1834,13 +1786,12 @@ fn append(
             .is_some_and(|expression| expression.is_block_like())
     };
     let separator = occupied && !comma(previous) && !block_arm(previous);
-    let multiline = contents.iter().any(|element| {
-        element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n')
-    }) || element.as_node().is_some_and(|node| {
-        node.descendants_with_tokens().any(|element| {
-            element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n')
-        })
-    });
+    let line_break =
+        |e: &SyntaxElement| e.kind() == SyntaxKind::WHITESPACE && e.to_string().contains('\n');
+    let multiline = contents.iter().any(line_break)
+        || element
+            .as_node()
+            .is_some_and(|n| n.descendants_with_tokens().any(|e| line_break(&e)));
     let indent = contents
         .iter()
         .filter_map(SyntaxElement::as_node)
@@ -1849,36 +1800,22 @@ fn append(
         .filter(|indent| !indent.is_empty())
         .unwrap_or_else(|| format!("{}    ", fragment::indentation(list)));
     let next = contents.get(end).ok_or("list has no closing delimiter")?;
-    let closing = matches!(next.kind(), T!['}'] | T![')'] | T![']'] | T![>] | T![|]);
-    let before = if multiline {
-        format!("\n{indent}")
-    } else if occupied
-        || contents
-            .first()
-            .is_some_and(|element| element.kind() == T!['{'])
-    {
-        " ".to_owned()
-    } else {
-        String::new()
+    let closing = region::closing(next.kind());
+    let spacing = |space, indent: &str| match (multiline, space) {
+        (true, _) => format!("\n{indent}"),
+        (false, true) => " ".into(),
+        (false, false) => String::new(),
     };
-    let after = if multiline {
-        format!(
-            "\n{}",
-            if closing {
-                fragment::indentation(list)
-            } else {
-                indent.clone()
-            }
-        )
-    } else if !closing || next.kind() == T!['}'] {
-        " ".to_owned()
-    } else {
-        String::new()
-    };
+    let before = spacing(occupied || previous.kind() == T!['{'], &indent);
+    let outer = (closing && multiline).then(|| fragment::indentation(list));
+    let after = spacing(
+        !closing || next.kind() == T!['}'],
+        outer.as_deref().unwrap_or(&indent),
+    );
     let trailing = !comma(&element)
         && element.kind() != SyntaxKind::REST_PAT
         && !block_arm(&element)
-        && (multiline || !closing || !occupied && tuple(list));
+        && (multiline || !closing || !occupied && crate::select::tuple(list));
     let element = element
         .as_node()
         .map(|node| fragment::indent(node, &indent).into())
@@ -1897,48 +1834,17 @@ fn insert_item(
     item: &SyntaxNode,
     position: Option<&(Location, Edge)>,
 ) -> Result<()> {
-    let list = if matches!(
-        node.kind(),
-        SyntaxKind::SOURCE_FILE
-            | SyntaxKind::ITEM_LIST
-            | SyntaxKind::ASSOC_ITEM_LIST
-            | SyntaxKind::STMT_LIST
-    ) {
-        node.clone()
-    } else {
-        crate::select::body(node)
-            .unwrap_or_else(|| node.clone())
-            .children()
-            .find(|node| {
-                matches!(
-                    node.kind(),
-                    SyntaxKind::ITEM_LIST | SyntaxKind::ASSOC_ITEM_LIST | SyntaxKind::STMT_LIST
-                )
-            })
-            .ok_or("selected object cannot contain items")?
-    };
+    let list = crate::select::item_list(node).ok_or("selected object has no item position")?;
     let contents = list.children_with_tokens().collect::<Vec<_>>();
-    let tail = ast::StmtList::cast(list.clone()).and_then(|list| list.tail_expr());
     let index = if let Some(position) = position {
-        let index = insertion(&list, position)?;
-        if let Some(tail) = &tail
-            && contents.get(index).is_none_or(|element| {
-                element.text_range().start() > tail.syntax().text_range().start()
-            })
-        {
-            return Err("item insertion must precede the tail expression".into());
-        }
-        index
+        insertion(&list, position)?
     } else {
-        let items = list
+        let declarations = list
             .children()
-            .filter(|node| !ast::AnyAttr::can_cast(node.kind()))
-            .collect::<Vec<_>>();
-        let declarations = items
-            .iter()
+            .filter(|n| !ast::AnyAttr::can_cast(n.kind()))
             .take_while(|node| {
                 matches!(node.kind(), SyntaxKind::USE | SyntaxKind::EXTERN_CRATE)
-                    || ast::Module::cast((*node).clone())
+                    || ast::Module::cast(node.clone())
                         .is_some_and(|module| module.semicolon_token().is_some())
             })
             .collect::<Vec<_>>();
@@ -1948,6 +1854,7 @@ fn insert_item(
                 .and_then(|tree| tree.path())
                 .and_then(|path| path.segments().next().map(|segment| segment.to_string()))
         };
+        let last = |kind| declarations.iter().rfind(|n| n.kind() == kind);
         let anchor = if item.kind() == SyntaxKind::USE {
             declarations
                 .iter()
@@ -1955,45 +1862,26 @@ fn insert_item(
                 .find(|node| {
                     node.kind() == SyntaxKind::USE && import_root(node) == import_root(item)
                 })
-                .or_else(|| {
-                    declarations
-                        .iter()
-                        .rev()
-                        .find(|node| node.kind() == SyntaxKind::USE)
-                })
-                .or_else(|| {
-                    declarations
-                        .iter()
-                        .rev()
-                        .find(|node| node.kind() == SyntaxKind::EXTERN_CRATE)
-                })
+                .or_else(|| last(SyntaxKind::USE))
+                .or_else(|| last(SyntaxKind::EXTERN_CRATE))
         } else {
-            declarations
-                .iter()
-                .rev()
-                .find(|node| node.kind() == SyntaxKind::MODULE)
-                .or_else(|| declarations.last())
+            last(SyntaxKind::MODULE).or_else(|| declarations.last())
         };
         if let Some(anchor) = anchor {
-            let index = contents
-                .iter()
-                .position(|element| element.as_node() == Some(*anchor))
-                .ok_or("missing declaration")?;
-            contents
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .find(|(_, element)| !element.kind().is_trivia())
-                .map_or(contents.len(), |(index, _)| index)
-        } else if let Some(first) = items.first() {
-            contents
-                .iter()
-                .position(|element| element.as_node() == Some(first))
-                .ok_or("missing first item")?
+            let after = anchor.index() + 1;
+            after
+                + contents[after..]
+                    .iter()
+                    .take_while(|e| e.kind().is_trivia())
+                    .count()
         } else {
             contents
                 .iter()
-                .position(|element| element.kind() == T!['}'])
+                .position(|e| {
+                    e.kind() == T!['}']
+                        || e.as_node()
+                            .is_some_and(|n| !ast::AnyAttr::can_cast(n.kind()))
+                })
                 .unwrap_or(contents.len())
         }
     };
@@ -2013,32 +1901,22 @@ fn insert_item(
                 if file { "" } else { "    " }
             )
         });
+    let grouped = |e: &SyntaxElement| {
+        e.kind() == item.kind()
+            && matches!(
+                item.kind(),
+                SyntaxKind::USE | SyntaxKind::MODULE | SyntaxKind::EXTERN_CRATE
+            )
+    };
     let before = match prior {
         None => indent.clone(),
-        Some(element)
-            if element.kind() == T!['{']
-                || element.kind() == item.kind()
-                    && matches!(
-                        item.kind(),
-                        SyntaxKind::USE | SyntaxKind::MODULE | SyntaxKind::EXTERN_CRATE
-                    ) =>
-        {
-            format!("\n{indent}")
-        }
+        Some(e) if e.kind() == T!['{'] || grouped(e) => format!("\n{indent}"),
         Some(_) => format!("\n\n{indent}"),
     };
     let after = match next {
         None => "\n".to_owned(),
         Some(element) if element.kind() == T!['}'] => format!("\n{}", fragment::indentation(&list)),
-        Some(element)
-            if element.kind() == item.kind()
-                && matches!(
-                    item.kind(),
-                    SyntaxKind::USE | SyntaxKind::MODULE | SyntaxKind::EXTERN_CRATE
-                ) =>
-        {
-            format!("\n{indent}")
-        }
+        Some(e) if grouped(e) => format!("\n{indent}"),
         Some(_) => format!("\n\n{indent}"),
     };
     insert(
