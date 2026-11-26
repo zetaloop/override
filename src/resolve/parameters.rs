@@ -163,11 +163,8 @@ pub(super) fn corresponding(
                 .collect(),
         )
     };
-    let root = declaration
-        .parents
-        .first()
-        .map_or(&declaration.root, |f| &f.root);
-    let external = declaration.krate != call.krate || !source.roots().any(|r| &r.root == root);
+    let external = declaration.krate != call.krate
+        || !source.roots().any(|r| &r.root == declaration.file_root());
     let params = params
         .iter()
         .map(|p| condition(p, external))

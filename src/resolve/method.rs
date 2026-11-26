@@ -66,10 +66,7 @@ pub(crate) fn qualifier(
     if let Some(target) = source.bound(at, name.syntax().text_range()) {
         return Ok(target.qualifier());
     }
-    let decl = at
-        .declaration
-        .as_deref()
-        .ok_or("receiver has no method declaration")?;
+    let decl = super::call_declaration(source, at, ast::Fn::can_cast)?;
     let mut implementation = decl
         .ancestors()
         .into_iter()
@@ -81,7 +78,7 @@ pub(crate) fn qualifier(
             .map(|(_, at)| at)
             .collect::<Vec<_>>();
         implementation = resolve(&defs, at, std::iter::empty(), call, name.text(), None)?
-            .filter(|m| m.matches(decl, None, name.text()))
+            .filter(|m| m.matches(&decl, None, name.text()))
             .and_then(|m| m.implementation);
     }
     if let Some(site) = &implementation

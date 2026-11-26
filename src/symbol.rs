@@ -1253,16 +1253,7 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
         let binding = matches[0];
         let import = binding.imports.iter().find(|route| {
             let import = &route.leaf;
-            scope.module == import.module
-                && scope
-                    .parents
-                    .first()
-                    .map_or(&scope.root, |frame| &frame.root)
-                    == import
-                        .parents
-                        .first()
-                        .map_or(&import.root, |frame| &frame.root)
-                && scope.range().contains_range(import.range())
+            scope.contains(import)
                 && ast::UseTree::cast(import.node.clone())
                     .is_some_and(|tree| tree.star_token().is_none())
                 && matches_target(&route.declaration, route.unresolved.as_deref(), namespace)

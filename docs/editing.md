@@ -179,7 +179,7 @@ source.select(item("run"))?.add_attribute("#[inline]")?;
 | `set_type("u64")` | Replaces a selected type or an object's declared type |
 | `set_return_type("Result<()>")` | Changes a function's return type |
 | `set_signature("pub fn run(input: &Input)")` | Replaces a function header, retaining its body and attributes |
-| `remove()` | Removes a declaration, member, attribute, import or named argument |
+| `remove()` | Removes the selected syntax or region, including its separator in a list |
 
 `rename` changes only the declaration or alias. [Symbol redirection](#redirecting-symbols-and-calls) updates the references to it.
 

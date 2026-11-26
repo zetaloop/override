@@ -268,10 +268,7 @@ impl Selector {
                     Step::Argument(name)
                         if scope.region.is_none() && arguments(&scope.node).is_some() =>
                     {
-                        if let Some(mut argument) = resolve::argument(source, scope, name)? {
-                            argument.argument = true;
-                            next.push(argument);
-                        }
+                        next.extend(resolve::argument(source, scope, name)?);
                     }
                     Step::Attribute(text) if scope.region.is_none() => {
                         let name = fragment::path(text, source.edition)
@@ -446,7 +443,7 @@ impl Selector {
             }
             current.clear();
             for candidate in next {
-                if !current.contains(&candidate) {
+                if !current.iter_mut().any(|old| old.merge(&candidate)) {
                     current.push(candidate);
                 }
             }

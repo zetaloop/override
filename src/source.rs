@@ -62,8 +62,7 @@ impl Source {
     }
 
     pub(crate) fn bound(&self, at: &Location, name: TextRange) -> Option<&Target> {
-        let root = at.parents.first().map_or(&at.root, |frame| &frame.root);
-        if root != &self.root {
+        if at.file_root() != &self.root {
             return None;
         }
         let range = name + at.offset();
@@ -115,6 +114,20 @@ impl Source {
             })
     }
 
+    pub(crate) fn reparse(&mut self) -> Result<()> {
+        self.root = fragment::file(&self.to_string(), self.edition)?;
+        self.methods.retain_mut(|(token, _)| {
+            let Some(new) =
+                token_at(&self.root, token.text_range()).filter(|t| t.text() == token.text())
+            else {
+                return false;
+            };
+            *token = new;
+            true
+        });
+        Ok(())
+    }
+
     pub fn describe(&mut self, description: &str) -> Result<()> {
         let root = match fragment::file(description, self.edition) {
             Ok(root) => root,
@@ -147,20 +160,11 @@ impl Source {
     }
 
     pub fn declaration(&self, selector: Selector) -> Result<Declaration> {
-        let location = self.locate(&selector)?;
-        Ok(Declaration {
-            location: if location.symbol.is_some() {
-                *location.declaration.ok_or("symbol has no declaration")?
-            } else {
-                location
-            },
-        })
+        Ok(self.locate(&selector)?.into_declaration())
     }
 
     fn locate(&self, selector: &Selector) -> Result<Location> {
-        let mut root = Location::root(self.root.clone(), self.edition);
-        root.module = self.module.clone();
-        let matches = selector.resolve(self, &[root])?;
+        let matches = selector.resolve(self, &[self.roots().next().unwrap()])?;
         match matches.as_slice() {
             [location] => {
                 let mut location = location.clone();
@@ -216,18 +220,7 @@ impl Declaration {
             .last()
             .ok_or("missing declaration root")?;
         Ok(Self {
-            location: Location {
-                root,
-                node: function.syntax().clone(),
-                edition,
-                krate: String::new(),
-                module: String::new(),
-                parents: Vec::new(),
-                region: None,
-                declaration: None,
-                symbol: None,
-                argument: false,
-            },
+            location: Location::root(root, edition).at(function.syntax().clone()),
         })
     }
 }
@@ -248,26 +241,13 @@ impl Selected<'_> {
     }
 
     pub fn declaration(&self) -> Declaration {
-        Declaration {
-            location: if self.location.symbol.is_some() {
-                *self
-                    .location
-                    .declaration
-                    .clone()
-                    .expect("selected symbol has a declaration")
-            } else {
-                self.location.clone()
-            },
-        }
+        self.location.clone().into_declaration()
     }
 
     pub(crate) fn edit<T>(
         self,
         operation: impl FnOnce(&SyntaxEditor, &SyntaxNode, Edition) -> Result<T>,
     ) -> Result<T> {
-        if self.location.region.is_some() {
-            return Err("a region supports extraction and wrapping".into());
-        }
         if self.location.symbol.is_some() {
             return Err("a symbol selection supports redirection".into());
         }
@@ -278,7 +258,11 @@ impl Selected<'_> {
             return Err("an insertion position requires adding a member".into());
         }
         let (editor, _) = SyntaxEditor::new(self.location.root.clone());
-        let result = operation(&editor, &self.location.node, self.source.edition)?;
+        let node = self
+            .location
+            .object()
+            .ok_or("this edit requires a single syntax node")?;
+        let result = operation(&editor, node, self.source.edition)?;
         let mut offset = self.location.offset();
         let (mut root, mut methods) = self.source.finish(editor, &self.location.root, offset, []);
         for parent in self.location.parents.iter().rev() {
@@ -317,13 +301,12 @@ pub(crate) struct Location {
     pub region: Option<Vec<SyntaxElement>>,
     pub declaration: Option<Box<Location>>,
     pub symbol: Option<String>,
-    pub argument: bool,
+    pub receiver_of: Option<Box<Location>>,
 }
 
 impl PartialEq for Location {
     fn eq(&self, other: &Self) -> bool {
         self.symbol == other.symbol
-            && self.argument == other.argument
             && self.region.is_some() == other.region.is_some()
             && self.krate == other.krate
             && self.module == other.module
@@ -333,6 +316,43 @@ impl PartialEq for Location {
 }
 
 impl Location {
+    fn into_declaration(self) -> Declaration {
+        Declaration {
+            location: if self.symbol.is_some() {
+                *self.declaration.expect("selected symbol has a declaration")
+            } else {
+                self
+            },
+        }
+    }
+
+    pub fn file_root(&self) -> &SyntaxNode {
+        self.parents.first().map_or(&self.root, |frame| &frame.root)
+    }
+
+    pub fn merge(&mut self, other: &Self) -> bool {
+        if self != other
+            || matches!((&self.receiver_of, &other.receiver_of), (Some(a),Some(b)) if a!=b)
+        {
+            return false;
+        }
+        if self.receiver_of.is_none() {
+            self.receiver_of.clone_from(&other.receiver_of);
+        }
+        true
+    }
+
+    pub fn object(&self) -> Option<&SyntaxNode> {
+        let Some(region) = &self.region else {
+            return Some(&self.node);
+        };
+        let mut elements = region.iter().filter(|e| !e.kind().is_trivia());
+        elements
+            .next()?
+            .as_node()
+            .filter(|_| elements.next().is_none())
+    }
+
     pub fn root(root: SyntaxNode, edition: Edition) -> Self {
         Self {
             node: root.clone(),
@@ -344,12 +364,15 @@ impl Location {
             region: None,
             declaration: None,
             symbol: None,
-            argument: false,
+            receiver_of: None,
         }
     }
 
     pub fn at(&self, node: SyntaxNode) -> Self {
-        let root = node.ancestors().last().unwrap_or_else(|| node.clone());
+        if node == self.node {
+            return self.clone();
+        }
+        let root = node.ancestors().last().unwrap();
         let parents = if root == self.root {
             self.parents.clone()
         } else {
@@ -359,12 +382,10 @@ impl Location {
                 .map_or_else(Vec::new, |index| self.parents[..index].to_vec())
         };
         Self {
-            region: (node == self.node).then(|| self.region.clone()).flatten(),
-            declaration: (node == self.node)
-                .then(|| self.declaration.clone())
-                .flatten(),
-            symbol: (node == self.node).then(|| self.symbol.clone()).flatten(),
-            argument: self.argument && node == self.node,
+            region: None,
+            declaration: None,
+            symbol: None,
+            receiver_of: None,
             node,
             root,
             parents,
@@ -397,26 +418,20 @@ impl Location {
                 )
             })
             .unwrap_or_else(|| self.node.text_range());
-        let offset = self.offset();
-        TextRange::new(range.start() + offset, range.end() + offset)
+        range + self.offset()
     }
 
     pub fn contains(&self, other: &Self) -> bool {
         self.krate == other.krate
             && self.module == other.module
-            && self.parents.first().map_or(&self.root, |f| &f.root)
-                == other.parents.first().map_or(&other.root, |f| &f.root)
+            && self.file_root() == other.file_root()
             && self.range().contains_range(other.range())
     }
 
     pub fn same(&self, other: &Self) -> bool {
         self.node.kind() == other.node.kind()
             && self.range() == other.range()
-            && self.parents.first().map_or(&self.root, |frame| &frame.root)
-                == other
-                    .parents
-                    .first()
-                    .map_or(&other.root, |frame| &frame.root)
+            && self.file_root() == other.file_root()
             && self
                 .parents
                 .iter()
@@ -437,16 +452,12 @@ impl Location {
 
     pub fn descendants(&self) -> Vec<Self> {
         let mut nodes = Vec::new();
-        self.visit(&mut nodes);
-        if let Some(region) = &self.region
-            && let (Some(first), Some(last)) = (region.first(), region.last())
-        {
-            let offset = self.offset();
-            let range = TextRange::new(
-                first.text_range().start() + offset,
-                last.text_range().end() + offset,
-            );
-            nodes.retain(|node| range.contains_range(node.range()));
+        if let Some(range) = &self.region {
+            for n in range.iter().filter_map(SyntaxElement::as_node) {
+                self.at(n.clone()).visit(&mut nodes);
+            }
+        } else {
+            self.visit(&mut nodes);
         }
         nodes
     }

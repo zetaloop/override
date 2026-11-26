@@ -593,16 +593,14 @@ impl Selected<'_> {
         })
     }
 
-    pub fn remove(self) -> Result<()> {
-        let argument = self.location.argument;
-        if argument
-            && let Some(call) = self
-                .location
-                .node
-                .parent()
-                .and_then(ast::MethodCallExpr::cast)
+    pub fn remove(mut self) -> Result<()> {
+        if let Some(node) = self.location.object()
+            && let Some(call) = node.parent().and_then(ast::MethodCallExpr::cast)
+            && call.receiver().is_some_and(|r| r.syntax() == node)
         {
-            let owner = resolve::method::qualifier(self.source, &self.location, &call)?;
+            let mut site = self.location.at(call.syntax().clone());
+            site.declaration = self.location.receiver_of.clone();
+            let owner = resolve::method::qualifier(self.source, &site, &call)?;
             let dot = call.dot_token().ok_or("method call has no dot")?;
             let suffix = call
                 .syntax()
@@ -617,50 +615,43 @@ impl Selected<'_> {
                 Ok(())
             });
         }
-        self.edit(|editor, node, _| {
-            if let Some(tree) = ast::UseTree::cast(node.clone()) {
+        let region = self.location.region.take();
+        let mut source = self.source.clone();
+        Selected {
+            source: &mut source,
+            ..self
+        }
+        .edit(|editor, node, _| {
+            if let Some(range) = region {
+                remove_range(
+                    editor,
+                    range.first().unwrap().clone(),
+                    range.last().unwrap().clone(),
+                );
+            } else if let Some(tree) = ast::UseTree::cast(node.clone()) {
                 let branch = import_branch(&tree)?;
                 if let Some(tree) = ast::UseTree::cast(branch.clone()) {
                     tree.remove(editor);
                 } else {
                     remove_node(editor, &branch);
                 }
-                return Ok(());
+            } else if node.parent().is_none() {
+                if let (Some(a), Some(b)) =
+                    (node.first_child_or_token(), node.last_child_or_token())
+                {
+                    editor.delete_all(a..=b);
+                }
+            } else {
+                let statement = node.parent().filter(|p| {
+                    matches!(p.kind(), SyntaxKind::EXPR_STMT | SyntaxKind::CONST_ARG)
+                });
+                remove_node(editor, statement.as_ref().unwrap_or(node));
             }
-            let item = ast::Item::can_cast(node.kind())
-                && (!ast::MacroCall::can_cast(node.kind())
-                    || node.parent().is_some_and(|parent| {
-                        matches!(
-                            parent.kind(),
-                            SyntaxKind::SOURCE_FILE
-                                | SyntaxKind::ITEM_LIST
-                                | SyntaxKind::ASSOC_ITEM_LIST
-                        )
-                    }));
-            if !(argument
-                && node
-                    .parent()
-                    .is_some_and(|parent| ast::ArgList::can_cast(parent.kind()))
-                || item
-                || ast::AnyAttr::can_cast(node.kind())
-                || matches!(
-                    node.kind(),
-                    SyntaxKind::RECORD_FIELD
-                        | SyntaxKind::TUPLE_FIELD
-                        | SyntaxKind::RECORD_EXPR_FIELD
-                        | SyntaxKind::VARIANT
-                        | SyntaxKind::PARAM
-                        | SyntaxKind::SELF_PARAM
-                        | SyntaxKind::TYPE_PARAM
-                        | SyntaxKind::CONST_PARAM
-                        | SyntaxKind::LIFETIME_PARAM
-                ))
-            {
-                return Err("selected object is not a removable declaration or member".into());
-            }
-            remove_node(editor, node);
             Ok(())
-        })
+        })?;
+        source.reparse()?;
+        *self.source = source;
+        Ok(())
     }
 
     pub fn add_use(mut self, declaration: &str) -> Result<()> {
@@ -1438,116 +1429,115 @@ fn separator(node: &SyntaxNode, expression: &ast::Expr) -> Option<ra_ap_syntax::
 }
 
 fn remove_node(editor: &SyntaxEditor, node: &SyntaxNode) {
-    let mut first: SyntaxElement = node.clone().into();
-    let mut last = first.clone();
+    remove_range(editor, node.clone().into(), node.clone().into());
+}
+
+fn leading_comment(node: &SyntaxNode) -> impl Iterator<Item = SyntaxElement> {
+    let mut same_line = node
+        .first_child_or_token()
+        .is_some_and(|e| e.kind() == SyntaxKind::COMMENT);
+    node.children_with_tokens().take_while(move |e| {
+        let take = same_line && e.kind().is_trivia();
+        same_line &= !(e.kind() == SyntaxKind::WHITESPACE && e.to_string().contains('\n'));
+        take
+    })
+}
+
+fn remove_range(editor: &SyntaxEditor, mut first: SyntaxElement, mut last: SyntaxElement) {
+    let parent = first.parent().unwrap();
+    if !ast::BinExpr::can_cast(parent.kind())
+        && let Some(eq) =
+            ra_ap_syntax::algo::non_trivia_sibling(first.clone(), ra_ap_syntax::Direction::Prev)
+                .filter(|e| e.kind() == T![=])
+    {
+        first = eq;
+    }
+    let selected = first.text_range().cover(last.text_range());
+    let separator = match parent.kind() {
+        SyntaxKind::OR_PAT => T![|],
+        SyntaxKind::TYPE_BOUND_LIST => T![+],
+        _ => T![,],
+    };
     let mut prefix = Vec::new();
-    if node
+    if first
         .prev_sibling_or_token()
         .is_some_and(|element| !element.to_string().contains('\n'))
-        && node
-            .first_child_or_token()
-            .is_some_and(|element| element.kind() == SyntaxKind::COMMENT)
+        && let Some(node) = first.as_node()
     {
-        for element in node
-            .children_with_tokens()
-            .take_while(|element| element.kind().is_trivia())
-        {
-            let newline =
-                element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n');
-            prefix.push(element);
-            if newline {
-                break;
-            }
-        }
+        prefix.extend(leading_comment(node));
     }
-    let following = std::iter::successors(node.next_sibling_or_token(), |element| {
-        element.next_sibling_or_token()
-    })
-    .collect::<Vec<_>>();
-    let mut end = 0;
-    while following
-        .get(end)
-        .is_some_and(|element| element.kind() == SyntaxKind::WHITESPACE)
+    let space = |e: &SyntaxElement| e.kind() == SyntaxKind::WHITESPACE;
+    let mut following = std::iter::successors(
+        last.next_sibling_or_token(),
+        SyntaxElement::next_sibling_or_token,
+    )
+    .peekable();
+    if let Some(token) = following
+        .clone()
+        .find(|e| !space(e))
+        .filter(|e| e.kind() == separator)
     {
-        end += 1;
-    }
-    let comma = following
-        .get(end)
-        .is_some_and(|element| element.kind() == T![,]);
-    if comma {
-        last = following[end].clone();
-        end += 1;
-    } else {
-        end = 0;
+        following.by_ref().find(|e| e == &token);
+        last = token;
     }
     let mut newline = false;
-    while let Some(element) = following.get(end) {
-        if element.kind() == SyntaxKind::WHITESPACE {
-            newline |= element.to_string().contains('\n');
-        } else if element.kind() != SyntaxKind::COMMENT || newline {
-            break;
-        }
-        end += 1;
-    }
-    if !newline
-        && let Some(next) = following.get(end).and_then(SyntaxElement::as_node)
-        && next
-            .first_child_or_token()
-            .is_some_and(|element| element.kind() == SyntaxKind::COMMENT)
+    while let Some(e) =
+        following.next_if(|e| space(e) || (!newline && e.kind() == SyntaxKind::COMMENT))
     {
-        for element in next
-            .children_with_tokens()
-            .take_while(|element| element.kind().is_trivia())
-        {
-            let newline =
-                element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n');
+        newline |= space(&e) && e.to_string().contains('\n');
+        last = e;
+    }
+    let next = following.peek();
+    if !newline && let Some(next) = next.and_then(SyntaxElement::as_node) {
+        for element in leading_comment(next) {
             editor.delete(element);
-            if newline {
-                break;
-            }
         }
     }
-    let closing = following
-        .get(end)
-        .is_none_or(|element| matches!(element.kind(), T!['}'] | T![')'] | T![>] | T![|]));
+    let closing = next.is_none_or(|element| {
+        matches!(element.kind(), T!['}'] | T![')'] | T![']'] | T![>] | T![|])
+    });
     if closing {
-        if let Some(space) = first
-            .prev_sibling_or_token()
-            .filter(|element| element.kind() == SyntaxKind::WHITESPACE)
-        {
+        if let Some(space) = first.prev_sibling_or_token().filter(space) {
             first = space;
         }
         if !newline
-            && let Some(separator) = first
+            && let Some(token) = first
                 .prev_sibling_or_token()
-                .filter(|element| element.kind() == T![,])
+                .filter(|element| element.kind() == separator)
         {
-            first = separator;
+            first = token;
         }
-        if end > 0
-            && following[end - 1].kind() == SyntaxKind::WHITESPACE
-            && (newline
-                || following
-                    .get(end)
-                    .is_some_and(|element| element.kind() == T!['}']))
+        if last.text_range().end() > selected.end()
+            && space(&last)
+            && (newline || next.is_some_and(|e| e.kind() == T!['}']))
         {
-            if end > 1 {
-                last = following[end - 2].clone();
-            }
-        } else if end > 0 {
-            last = following[end - 1].clone();
+            last = last.prev_sibling_or_token().unwrap();
         }
-        if prefix
-            .last()
-            .is_some_and(|element| element.kind() == SyntaxKind::WHITESPACE)
-        {
+        if prefix.last().is_some_and(space) {
             prefix.pop();
         }
         if !prefix.is_empty() {
             prefix.insert(0, whitespace(" "));
         }
-    } else if end > 0 {
-        last = following[end - 1].clone();
+    }
+    if matches!(
+        parent.kind(),
+        SyntaxKind::TUPLE_EXPR | SyntaxKind::TUPLE_PAT | SyntaxKind::TUPLE_TYPE
+    ) {
+        let mut remaining = parent.children().filter(|n| {
+            !ast::AnyAttr::can_cast(n.kind()) && !selected.contains_range(n.text_range())
+        });
+        if let Some(only) = remaining.next()
+            && remaining.next().is_none()
+        {
+            let deleted = first.text_range().cover(last.text_range());
+            if !parent
+                .children_with_tokens()
+                .any(|e| e.kind() == T![,] && !deleted.contains_range(e.text_range()))
+            {
+                editor.insert(Position::after(only), make::token(T![,]));
+            }
+        }
     }
     editor.replace_all(first..=last, prefix);
 }

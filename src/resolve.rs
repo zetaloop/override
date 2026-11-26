@@ -1020,8 +1020,10 @@ pub(crate) fn argument(
             .or_else(|| arguments(&location.node)?.args().next())
             .ok_or("call has no receiver")?;
         let mut value = location.at(receiver.syntax().clone());
-        if method.is_some() {
-            value.declaration = Some(Box::new(declaration));
+        if method.is_some()
+            && (location.declaration.is_some() || matches!(parameter, Parameter::Declaration(_)))
+        {
+            value.receiver_of = Some(Box::new(declaration));
         }
         return Ok(Some(value));
     }
@@ -1214,9 +1216,7 @@ pub(crate) fn fields(source: &Source, location: &Location, name: &str) -> Result
                     .iter()
                     .position(|member| member.syntax() == &field.node)
                     .ok_or("selected member does not belong to the constructor")?;
-                let mut value = location.at(arguments[position].syntax().clone());
-                value.argument = true;
-                Ok(value)
+                Ok(location.at(arguments[position].syntax().clone()))
             })
             .collect();
     }
