@@ -1182,7 +1182,22 @@ impl Selected<'_> {
                 .cloned()
                 .and_then(ast::Expr::cast)
                 .and_then(|expr| separator(last.as_node()?, &expr));
-            let start = location.offset() + first.text_range().start();
+            let mut replacements: Vec<SyntaxElement> = transformed
+                .retained
+                .into_iter()
+                .flat_map(|u| {
+                    [
+                        u.syntax().clone().into(),
+                        whitespace(&format!("\n{indentation}")),
+                    ]
+                })
+                .collect();
+            let start = location.offset()
+                + first.text_range().start()
+                + replacements
+                    .iter()
+                    .map(|e| e.text_range().len())
+                    .sum::<ra_ap_syntax::TextSize>();
             let local_call = (dot || block_local).then(|| {
                 let root = replacement.as_node().unwrap();
                 let kind = if dot {
@@ -1196,9 +1211,8 @@ impl Selected<'_> {
                     kind,
                 )
             });
-            let replacements = std::iter::once(replacement)
-                .chain(separator.map(Into::into))
-                .collect();
+            replacements.push(replacement);
+            replacements.extend(separator.map(SyntaxElement::from));
             editor.replace_all(first.clone()..=last.clone(), replacements);
             Ok((generated, transformed.declaration, local_call))
         })?;
@@ -1437,7 +1451,7 @@ fn check_extraction_call(
     Ok(())
 }
 
-fn import_branch(tree: &ast::UseTree) -> Result<SyntaxNode> {
+pub(crate) fn import_branch(tree: &ast::UseTree) -> Result<SyntaxNode> {
     let mut branch = tree.clone();
     while let Some(list) = branch.syntax().parent().and_then(ast::UseTreeList::cast) {
         if list.use_trees().count() != 1 {

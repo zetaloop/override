@@ -3,11 +3,21 @@ use ra_ap_syntax::{AstNode, SyntaxNode, ast};
 use crate::{Result, Source, flow::Edit, source::Location};
 
 #[derive(Default)]
-pub(crate) struct Macros;
+pub(crate) struct Macros {}
 
 pub(crate) enum Scope {}
 
 impl Scope {
+    pub fn imports(
+        &self,
+        _: ra_ap_syntax::TextRange,
+        _: &str,
+    ) -> Vec<(ra_ap_syntax::TextRange, ast::UseTree)> {
+        match *self {}
+    }
+    pub fn macro_declaration(&self, _: ra_ap_syntax::TextRange) -> Option<ra_ap_syntax::TextRange> {
+        match *self {}
+    }
     pub fn block_call(
         _: &Source,
         _: &Location,
@@ -26,19 +36,33 @@ impl Scope {
         &self,
         _: ra_ap_syntax::TextRange,
         _: &str,
-        _: impl FnOnce(ast::UseTree, ra_ap_syntax::TextRange),
-    ) -> bool {
+        _: crate::symbol::Namespace,
+    ) -> Option<crate::flow::Reference> {
         match *self {}
     }
 }
 
 impl Macros {
+    pub fn exposes_declarations(
+        &mut self,
+        _: &Source,
+        _: usize,
+        site: &Location,
+        call: &ast::MacroCall,
+    ) -> Result<bool> {
+        Err(format!(
+            "resolving declarations from `{}!` at {:?} requires the `expand` feature",
+            call.path().ok_or("macro call has no path")?,
+            site.range()
+        )
+        .into())
+    }
     pub fn source_range(
         &self,
-        _: usize,
-        _: ra_ap_syntax::TextRange,
+        view: usize,
+        range: ra_ap_syntax::TextRange,
     ) -> Option<ra_ap_syntax::TextRange> {
-        None
+        (view == 0).then_some(range)
     }
     pub fn bound<'s>(
         &self,

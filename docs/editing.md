@@ -308,6 +308,8 @@ The signature defines the new helper, and `arguments` gives the expressions pass
 
 The helper goes next to the original function, in the same `impl` or trait if there is one. For a block-local helper, choose a name visible at the call site. An async signature makes the call awaited.
 
+A local item can be used before its declaration. If extracting the declaration would change a reference left in the caller, the error identifies both locations. Select after the declaration to leave it in the caller. Imports in the selected code stay with their users: a grouped `use` can supply different names to the caller and the helper.
+
 When the selected code relies on a local `use`, `extract` brings the required name into the helper. This includes traits used through method calls. If the supplied source leaves the target of `b.score()` unclear, the patch can name the method before extracting the surrounding `if`:
 
 ```rust

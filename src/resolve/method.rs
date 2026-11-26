@@ -288,16 +288,18 @@ fn receiver(
     at: &Location,
     parents: &[&Location],
     expr: &ast::Expr,
+    imports: &[(Location, ast::UseTree)],
 ) -> Option<Ty> {
     match expr {
         ast::Expr::MethodCallExpr(call) => {
-            let method = resolve(
+            let method = with_imports(
                 defs,
                 at,
                 parents.iter().copied(),
                 call,
                 call.name_ref()?.text(),
                 None,
+                imports,
             )
             .ok()??;
             let decl = method.declaration.as_ref()?;
@@ -342,9 +344,9 @@ fn receiver(
                 })
             }
         }
-        ast::Expr::ParenExpr(e) => receiver(defs, at, parents, &e.expr()?),
+        ast::Expr::ParenExpr(e) => receiver(defs, at, parents, &e.expr()?, imports),
         ast::Expr::RefExpr(e) => {
-            let mut ty = receiver(defs, at, parents, &e.expr()?)?;
+            let mut ty = receiver(defs, at, parents, &e.expr()?, imports)?;
             ty.refs.push(if e.mut_token().is_some() {
                 Ref::Mut
             } else {
@@ -405,7 +407,18 @@ fn receiver(
                         Ty::parse(defs, decl, remaining.iter().copied(), ty)
                     } else {
                         let value = binding.initializer()?;
-                        receiver(defs, &decl.at(value.syntax().clone()), remaining, &value)
+                        let site = decl.at(value.syntax().clone());
+                        let imports = imports
+                            .iter()
+                            .filter(|(u, _)| {
+                                u.ancestors()
+                                    .into_iter()
+                                    .find_map(ast::StmtList::cast)
+                                    .is_some_and(|list| u.at(list.syntax().clone()).contains(&site))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        receiver(defs, &site, remaining, &value, &imports)
                     }
                 }
                 _ => None,
@@ -464,6 +477,7 @@ fn trait_binding<'a>(
     context: &Location,
     path: &ast::Path,
     scopes: impl Iterator<Item = &'a Location>,
+    imports: &[(Location, ast::UseTree)],
 ) -> Option<(Binding, String)> {
     let bindings = symbol::lookup(
         defs,
@@ -483,7 +497,13 @@ fn trait_binding<'a>(
         path.segment()?.name_ref()?.to_string()
     };
     let mut scopes = scopes;
-    let binding = scopes.find_map(|at| symbol::in_scope_trait(defs, at, target, &name))?;
+    let binding = scopes
+        .find_map(|at| symbol::in_scope_trait(defs, at, target, &name))
+        .or_else(|| {
+            imports
+                .iter()
+                .find_map(|(at, tree)| symbol::via_import(defs, at, tree, target, &name))
+        })?;
     Some((binding, name))
 }
 
@@ -495,6 +515,18 @@ pub(crate) fn resolve<'a>(
     name: &str,
     explicit: Option<&Target>,
 ) -> Result<Option<Method>> {
+    with_imports(defs, at, parents, call, name, explicit, &[])
+}
+
+pub(crate) fn with_imports<'a>(
+    defs: &[Location],
+    at: &'a Location,
+    parents: impl Iterator<Item = &'a Location> + Clone,
+    call: &ast::MethodCallExpr,
+    name: &str,
+    explicit: Option<&Target>,
+    imports: &[(Location, ast::UseTree)],
+) -> Result<Option<Method>> {
     let scopes = std::iter::once(at).chain(parents.clone());
     let bound = if let Some(target) = explicit {
         let context = scopes.clone().last().unwrap_or(at);
@@ -504,7 +536,7 @@ pub(crate) fn resolve<'a>(
             .trait_
             .as_ref()
             .map(|path| {
-                trait_binding(defs, context, path, scopes.clone())
+                trait_binding(defs, context, path, scopes.clone(), imports)
                     .ok_or_else(|| format!("bound trait `{path}` is unavailable at `{call}`"))
             })
             .transpose()?;
@@ -519,7 +551,7 @@ pub(crate) fn resolve<'a>(
         Some((ty, _, _)) => ty.clone(),
         None => match call
             .receiver()
-            .and_then(|e| receiver(defs, at, &parents.clone().collect::<Vec<_>>(), &e))
+            .and_then(|e| receiver(defs, at, &parents.clone().collect::<Vec<_>>(), &e, imports))
         {
             Some(ty) => ty,
             None => return Ok(None),
@@ -543,7 +575,7 @@ pub(crate) fn resolve<'a>(
             Some(ast::Type::PathType(t)) => {
                 let Some(b) = t
                     .path()
-                    .and_then(|p| trait_binding(defs, decl, &p, scopes.clone()))
+                    .and_then(|p| trait_binding(defs, decl, &p, scopes.clone(), imports))
                 else {
                     continue;
                 };

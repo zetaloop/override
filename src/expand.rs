@@ -321,10 +321,15 @@ impl Macros {
         if let Some(imports) = imports.as_deref_mut()
             && !resolve::path_name(&path).starts_with("$crate::")
         {
-            imports.binding(&path.to_string(), &binding, |destination| {
-                self.resolve(source, 0, destination, &path)
-                    .is_ok_and(|b| binding.same_target(&b))
-            })?;
+            imports.binding(
+                &path.to_string(),
+                Namespace::Macro,
+                &binding,
+                |destination| {
+                    self.resolve(source, 0, destination, &path)
+                        .is_ok_and(|b| binding.same_target(&b))
+                },
+            )?;
         }
         let mut definition = binding.declaration;
         let input = call.token_tree().ok_or("macro call has no arguments")?;
@@ -381,7 +386,7 @@ impl Macros {
         let expansion = transcribe(&self.db, &rule, &args, call.syntax(), generated)
             .map_err(|e| format!("`{path}!` at {:?}: {e}", at.range()))?;
         let root = expansion.root.clone();
-        if let Some(imports) = imports.filter(|i| i.has_local_uses)
+        if let Some(imports) = imports.filter(|i| i.has_locals)
             && matches!(rule, Rule::Builtin(_))
             && let Some(format) = root.descendants().find_map(ast::FormatArgsExpr::cast)
         {
@@ -392,7 +397,9 @@ impl Macros {
                     .flatten()
             });
             builtin::captures(&format, |name| {
-                if input_range.is_some_and(|r| imports.query(&self.definitions, r, name)) {
+                if let Some(r) = input_range
+                    && imports.query(&self.definitions, r, name, Namespace::Value)?
+                {
                     return Ok(());
                 }
                 imports.reference(
@@ -416,7 +423,7 @@ impl Macros {
         Ok((self.views.len(), root))
     }
 
-    fn exposes_declarations(
+    pub(crate) fn exposes_declarations(
         &mut self,
         source: &Source,
         parent: usize,

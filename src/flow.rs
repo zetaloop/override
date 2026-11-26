@@ -1,5 +1,5 @@
 use ra_ap_syntax::{
-    AstNode, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextSize, ast,
+    AstNode, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, ast,
     ast::{HasName, HasVisibility, make},
     syntax_editor::{Position, SyntaxEditor},
 };
@@ -9,7 +9,7 @@ use crate::{
 };
 
 mod imports;
-pub(crate) use imports::Imports;
+pub(crate) use imports::{Imports, Reference};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Options {
@@ -102,25 +102,15 @@ impl Edit {
     pub fn text(&self) -> String {
         format!("{}{}{}", self.before, self.value, self.after)
     }
-
-    pub fn apply(text: &mut String, start: TextSize, mut edits: Vec<Self>) {
-        edits.sort_by_key(|edit| std::cmp::Reverse(edit.token.text_range().start()));
-        for edit in edits {
-            text.replace_range(
-                std::ops::Range::<usize>::from(edit.token.text_range() - start),
-                &edit.text(),
-            );
-        }
-    }
 }
 
-#[derive(Default)]
 struct Exits {
     macros: Macros,
     jumps: Vec<Jump>,
     tries: Vec<Location>,
-    imports: Option<Imports>,
+    imports: Imports,
     definitions: Vec<Location>,
+    track_exits: bool,
 }
 
 impl Exits {
@@ -128,9 +118,13 @@ impl Exits {
         source: &Source,
         scope: &Location,
         region: &[SyntaxElement],
-        imports: Option<Imports>,
+        retained: &[SyntaxNode],
+        mut imports: Imports,
+        macros: Macros,
+        flow: bool,
     ) -> Result<Self> {
-        let definitions = if imports.as_ref().is_some_and(|i| i.has_local_uses) {
+        imports.has_locals |= !retained.is_empty();
+        let definitions = if imports.has_locals {
             resolve::declarations(source)
                 .into_iter()
                 .map(|(_, at)| at)
@@ -139,11 +133,19 @@ impl Exits {
             Vec::new()
         };
         let mut exits = Self {
+            macros,
             imports,
             definitions,
-            ..Self::default()
+            jumps: Vec::new(),
+            tries: Vec::new(),
+            track_exits: flow,
         };
-        for node in region.iter().filter_map(SyntaxElement::as_node) {
+        for (caller, node) in retained.iter().map(|n| (true, n)).chain(
+            region
+                .iter()
+                .filter_map(SyntaxElement::as_node)
+                .map(|n| (false, n)),
+        ) {
             let at = scope.at(node.clone());
             let mut ancestors: Vec<_> = at
                 .ancestors()
@@ -152,6 +154,8 @@ impl Exits {
                 .rev()
                 .map(|n| (0, n))
                 .collect();
+            exits.imports.caller = caller.then(|| at.range());
+            exits.track_exits = flow && !caller;
             exits.visit(source, &at, 0, node, &mut ancestors, 0)?;
         }
         Ok(exits)
@@ -168,9 +172,14 @@ impl Exits {
     ) -> Result<()> {
         let kind = node.kind();
         let at = site.at(node.clone());
-        if let Some(imports) = &mut self.imports
-            && !self.definitions.is_empty()
-        {
+        if !self.definitions.is_empty() {
+            let imports = &mut self.imports;
+            imports.caller = imports.caller.map(|_| {
+                self.macros
+                    .source_range(view, node.text_range())
+                    .map(|r| r + site.offset())
+                    .unwrap_or_else(|| self.macros.parents(view).last().unwrap_or(site).range())
+            });
             let bound = ast::MethodCallExpr::cast(node.clone())
                 .and_then(|call| call.name_ref())
                 .and_then(|name| {
@@ -199,22 +208,11 @@ impl Exits {
             }
             let (expanded, root) =
                 self.macros
-                    .expand(source, view, &at, &call, self.imports.as_mut())?;
+                    .expand(source, view, &at, &call, Some(&mut self.imports))?;
             return self.visit(source, &at, expanded, &root, ancestors, inside);
         }
-        if self.imports.is_none()
-            && (ast::Item::can_cast(kind)
-                || kind == SyntaxKind::CLOSURE_EXPR
-                || ast::BlockExpr::cast(node.clone()).is_some_and(|b| {
-                    b.async_token().is_some()
-                        || b.gen_token().is_some()
-                        || b.const_token().is_some()
-                }))
-        {
-            return Ok(());
-        }
         let outer = ancestors.len() - inside;
-        if matches!(kind, SyntaxKind::RETURN_EXPR | SyntaxKind::TRY_EXPR) {
+        if self.track_exits && matches!(kind, SyntaxKind::RETURN_EXPR | SyntaxKind::TRY_EXPR) {
             let (index, (_, target)) = ancestors
                 .iter()
                 .enumerate()
@@ -243,7 +241,9 @@ impl Exits {
                     });
                 }
             }
-        } else if matches!(kind, SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR) {
+        } else if self.track_exits
+            && matches!(kind, SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR)
+        {
             let label = node
                 .children()
                 .find_map(ast::Lifetime::cast)
@@ -346,6 +346,26 @@ pub(crate) struct Transformed {
     pub binding: Option<ast::Pat>,
     pub return_type: Option<ast::Type>,
     pub declaration: Option<ast::Enum>,
+    pub retained: Vec<ast::Use>,
+}
+
+fn exposes<'a>(
+    macros: &mut Macros,
+    source: &Source,
+    at: &Location,
+    nodes: impl Iterator<Item = &'a SyntaxNode>,
+) -> Result<bool> {
+    for n in nodes {
+        let exposes = if let Some(call) = symbol::statement_macro(n.clone()) {
+            macros.exposes_declarations(source, 0, &at.at(call.syntax().clone()), &call)?
+        } else {
+            ast::Item::can_cast(n.kind())
+        };
+        if exposes {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn extract(
@@ -358,31 +378,43 @@ pub(crate) fn extract(
     options: Options,
 ) -> Result<Transformed> {
     let edition = source.edition();
-    if tail
+    let mut scope = location.clone();
+    scope.region = Some(region.to_vec());
+    let list = region
+        .first()
+        .and_then(SyntaxElement::parent)
+        .and_then(ast::StmtList::cast);
+    let direct = tail
         && options == Options::default()
-        && let Some(body) = location
-            .ancestors()
-            .into_iter()
-            .find_map(ast::Fn::cast)
-            .and_then(|f| f.body())
-            .and_then(|b| b.stmt_list())
-        && body
-            .syntax()
-            .children()
-            .eq(region.iter().filter_map(SyntaxElement::as_node).cloned())
-    {
-        // The helper returns directly to the caller and takes the entire local scope with it.
+        && list
+            .as_ref()
+            .and_then(|l| l.syntax().parent())
+            .and_then(|b| b.parent())
+            .is_some_and(|f| ast::Fn::can_cast(f.kind()));
+    let outside: Vec<_> = list
+        .iter()
+        .flat_map(|list| list.syntax().children())
+        .filter(|n| !scope.contains(&location.at(n.clone())) && !ast::AnyAttr::can_cast(n.kind()))
+        .collect();
+    let mut macros = Macros::default();
+    let split = !outside.is_empty()
+        && exposes(
+            &mut macros,
+            source,
+            location,
+            region.iter().filter_map(SyntaxElement::as_node),
+        )?;
+    if direct && !split && !exposes(&mut macros, source, location, outside.iter())? {
         return Ok(Transformed {
             body: fragment::block(region, edition)?,
             call,
             binding: None,
             return_type: None,
             declaration: None,
+            retained: Vec::new(),
         });
     }
     let tail = tail && options.outputs.is_empty();
-    let mut scope = location.clone();
-    scope.region = Some(region.to_vec());
     let mut bindings: Vec<(String, ast::Pat)> = Vec::new();
     if !options.outputs.is_empty() {
         let end = region
@@ -414,13 +446,17 @@ pub(crate) fn extract(
         macros,
         jumps,
         tries,
-        imports,
+        mut imports,
+        definitions,
         ..
     } = Exits::collect(
         source,
         location,
         region,
-        Some(Imports::new(source, &scope)?),
+        if split { &outside } else { &[] },
+        Imports::new(source, &scope, signature)?,
+        macros,
+        !direct,
     )?;
     let container = if !tries.is_empty() && options.propagate {
         let [target] = tries.as_slice() else {
@@ -626,20 +662,22 @@ pub(crate) fn extract(
         }
     }
     let mut contents = region.iter().map(ToString::to_string).collect::<String>();
-    Edit::apply(
-        &mut contents,
-        region
-            .first()
-            .ok_or("empty extraction region")?
-            .text_range()
-            .start(),
-        macros.project(views)?,
-    );
-    let uses = imports
+    let mut edits: Vec<(TextRange, String)> = macros
+        .project(views)?
         .into_iter()
-        .flat_map(|i| i.uses)
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|e| (e.token.text_range(), e.text()))
+        .collect();
+    let retained = imports.partition(region, &mut edits, &definitions)?;
+    let start = region
+        .first()
+        .ok_or("empty extraction region")?
+        .text_range()
+        .start();
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start()));
+    for (r, text) in edits {
+        contents.replace_range(std::ops::Range::<usize>::from(r - start), &text);
+    }
+    let uses = imports.uses.join("\n");
     let body = fragment::expression(&format!("{{{uses}{prefix}{contents}}}"), edition)?;
     let elements = body
         .syntax()
@@ -785,6 +823,7 @@ pub(crate) fn extract(
         })
     };
     Ok(Transformed {
+        retained,
         body,
         call: fragment::expression(&call, edition)?,
         binding,

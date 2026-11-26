@@ -104,6 +104,7 @@ pub(crate) fn method_import(
     method: &str,
     lost: impl Fn(&Location) -> bool,
     destination: &Location,
+    expanded: &[(Location, ast::UseTree)],
 ) -> Option<String> {
     let has_method = |node: &SyntaxNode| {
         node.children()
@@ -116,65 +117,87 @@ pub(crate) fn method_import(
                 })
             })
     };
+    let inspect = |site: &Location, leaf: &ast::UseTree| {
+        if !lost(site) {
+            return None;
+        }
+        let path = import_target(leaf);
+        let targets = lookup(
+            definitions,
+            site,
+            &path,
+            Some(Namespace::Type),
+            &mut HashSet::new(),
+        );
+        let glob = leaf.star_token().is_some();
+        for target in targets {
+            if glob && target.unresolved.is_none() {
+                for tr in definitions
+                    .iter()
+                    .filter(|d| d.node.kind() == SyntaxKind::TRAIT && has_method(&d.node))
+                {
+                    let name = name(&tr.node)?;
+                    let b = Binding::from(tr.clone());
+                    if via_import(definitions, site, leaf, &b, &name).is_some()
+                        && in_scope_trait(definitions, destination, &b, &name).is_none()
+                    {
+                        return Some(format!("{path}::{name}"));
+                    }
+                }
+            } else if target.unresolved.is_some()
+                || target.declaration.node.kind() == SyntaxKind::TRAIT
+                    && has_method(&target.declaration.node)
+            {
+                let name = path.rsplit("::").next()?;
+                if glob || in_scope_trait(definitions, destination, &target, name).is_none() {
+                    return Some(if glob { format!("{path}::*") } else { path });
+                }
+            }
+        }
+        None
+    };
     for scope in scopes(at) {
-        for tree in scope
+        let found = scope
             .node
             .children()
             .filter_map(ast::Use::cast)
-            .filter_map(|u| u.use_tree())
-        {
-            for leaf in tree
-                .syntax()
-                .descendants()
-                .filter_map(ast::UseTree::cast)
-                .filter(|t| t.use_tree_list().is_none())
-            {
-                let site = scope.at(leaf.syntax().clone());
-                if !lost(&site) {
-                    continue;
-                }
-                let path = resolve::import_path(&leaf);
-                let targets = lookup(
-                    definitions,
-                    &site,
-                    &path,
-                    Some(Namespace::Type),
-                    &mut HashSet::new(),
-                );
-                let glob = leaf.star_token().is_some();
-                for target in targets {
-                    if glob && target.unresolved.is_none() {
-                        for tr in definitions
-                            .iter()
-                            .filter(|d| d.node.kind() == SyntaxKind::TRAIT && has_method(&d.node))
-                        {
-                            let name = name(&tr.node)?;
-                            if let Some(b) =
-                                in_scope_trait(definitions, at, &tr.clone().into(), &name)
-                                && b.imports.iter().any(|i| lost(&i.leaf))
-                                && in_scope_trait(definitions, destination, &b, &name).is_none()
-                            {
-                                return Some(format!("{path}::{name}"));
-                            }
-                        }
-                    } else if target.unresolved.is_some()
-                        || target.declaration.node.kind() == SyntaxKind::TRAIT
-                            && has_method(&target.declaration.node)
-                    {
-                        let name = path.rsplit("::").next()?;
-                        if glob || in_scope_trait(definitions, destination, &target, name).is_none()
-                        {
-                            return Some(if glob { format!("{path}::*") } else { path });
-                        }
-                    }
-                }
-            }
+            .flat_map(|u| u.syntax().descendants().filter_map(ast::UseTree::cast))
+            .filter(|t| t.use_tree_list().is_none())
+            .find_map(|leaf| inspect(&scope.at(leaf.syntax().clone()), &leaf));
+        if found.is_some() {
+            return found;
         }
         if scope.node.kind() != SyntaxKind::STMT_LIST {
             break;
         }
     }
-    None
+    expanded.iter().find_map(|(site, leaf)| inspect(site, leaf))
+}
+
+pub(crate) fn import_target(tree: &ast::UseTree) -> String {
+    let path = resolve::import_path(tree);
+    if let Some(p) = path.strip_prefix("$crate::") {
+        format!("crate::{p}")
+    } else {
+        path
+    }
+}
+
+pub(crate) fn via_import(
+    defs: &[Location],
+    at: &Location,
+    tree: &ast::UseTree,
+    target: &Binding,
+    name: &str,
+) -> Option<Binding> {
+    let mut path = import_target(tree);
+    if tree.star_token().is_some() {
+        path = format!("{path}::{name}");
+    }
+    let route = lookup(defs, at, &path, Some(Namespace::Type), &mut HashSet::new());
+    let [b] = route.as_slice() else { return None };
+    b.same_target(target)
+        .then(|| b.clone().imported(&at.at(tree.syntax().clone()), name))
 }
 
 impl From<Location> for Binding {
