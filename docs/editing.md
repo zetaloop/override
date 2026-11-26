@@ -177,7 +177,7 @@ source.select(item("run"))?.add_attribute("#[inline]")?;
 | `add_bound("Sync")` | Appends a bound to the existing list |
 | `set_where_clause("where T: Clone")` | Sets the where clause; `""` removes it |
 | `set_type("u64")` | Replaces a selected type or an object's declared type |
-| `set_return_type("Result<()>")` | Changes a function's return type |
+| `set_return_type("Result<()>")` | Sets a function or closure's return type |
 | `set_signature("pub fn run(input: &Input)")` | Replaces a function header, retaining its body and attributes |
 | `remove()` | Removes the selected syntax or region, including its separator in a list |
 

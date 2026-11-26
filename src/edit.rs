@@ -3,7 +3,8 @@ use std::path::Path;
 use ra_ap_syntax::{
     AstNode, SyntaxElement, SyntaxKind, SyntaxNode, T,
     ast::{
-        self, HasGenericArgs, HasGenericParams, HasName, HasVisibility, edit::AstNodeEdit, make,
+        self, HasGenericArgs, HasGenericParams, HasName, HasTypeBounds, HasVisibility,
+        edit::AstNodeEdit, make,
     },
     match_ast,
     syntax_editor::{Position, Removable, SyntaxEditor},
@@ -75,27 +76,10 @@ impl Selected<'_> {
 
     pub fn set_visibility(self, visibility: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
-            if !matches!(
-                node.kind(),
-                SyntaxKind::FN
-                    | SyntaxKind::STRUCT
-                    | SyntaxKind::ENUM
-                    | SyntaxKind::UNION
-                    | SyntaxKind::TRAIT
-                    | SyntaxKind::MODULE
-                    | SyntaxKind::TYPE_ALIAS
-                    | SyntaxKind::CONST
-                    | SyntaxKind::STATIC
-                    | SyntaxKind::RECORD_FIELD
-                    | SyntaxKind::TUPLE_FIELD
-                    | SyntaxKind::USE
-                    | SyntaxKind::EXTERN_CRATE
-            ) {
-                return Err("selected object has no visibility".into());
-            }
+            let owner = ast::AnyHasVisibility::cast(node.clone())
+                .ok_or("selected object has no visibility position")?;
             let function = fragment::signature(&format!("{visibility} fn f()"), edition)?;
-            let old = node.children().find_map(ast::Visibility::cast);
-            match (old, function.visibility()) {
+            match (owner.visibility(), function.visibility()) {
                 (Some(old), Some(new)) => editor.replace(old.syntax(), new.syntax()),
                 (Some(old), None) => remove_node(editor, old.syntax()),
                 (None, Some(new)) => editor.insert_all(
@@ -302,25 +286,26 @@ impl Selected<'_> {
                 .children()
                 .find_map(ast::ParamList::cast)
                 .ok_or("selected object has no parameter list")?;
-            let function = fragment::signature(&format!("fn f({declaration})"), edition)?;
-            let parameters = function.param_list().ok_or("missing parameter list")?;
-            let parameters = parameters
-                .syntax()
-                .children()
-                .filter(|node| matches!(node.kind(), SyntaxKind::PARAM | SyntaxKind::SELF_PARAM))
-                .collect::<Vec<_>>();
-            let [parameter] = parameters.as_slice() else {
-                return Err("expected one parameter".into());
+            let parameters = if list.pipe_token().is_some() {
+                fragment::expression(&format!("|{declaration}| ()"), edition)?
+                    .syntax()
+                    .clone()
+            } else {
+                fragment::signature(&format!("fn f({declaration})"), edition)?
+                    .syntax()
+                    .clone()
             };
+            let mut parameters = fragment::one::<ast::ParamList>(&parameters)?
+                .syntax()
+                .children();
+            let parameter = parameters
+                .next()
+                .filter(|_| parameters.next().is_none())
+                .ok_or("expected one parameter")?;
             if ast::SelfParam::can_cast(parameter.kind()) && list.self_param().is_some() {
                 return Err("function already has a receiver".into());
             }
-            append(
-                editor,
-                list.syntax(),
-                parameter.clone().into(),
-                position.as_ref(),
-            )
+            append(editor, list.syntax(), parameter.into(), position.as_ref())
         })
     }
 
@@ -371,9 +356,9 @@ impl Selected<'_> {
         let bound = fragment::one::<ast::TypeBound>(signature.syntax())?;
         if let Some(old) = self
             .location
-            .node
-            .children()
-            .find_map(ast::TypeBoundList::cast)
+            .object()
+            .and_then(|n| ast::AnyHasTypeBounds::cast(n.clone()))
+            .and_then(|o| o.type_bound_list())
             && old.bounds().next().is_some()
         {
             let separator = if old.syntax().last_token().is_some_and(|t| t.kind() == T![+]) {
@@ -391,18 +376,11 @@ impl Selected<'_> {
         self.edit(|editor, node, edition| {
             let signature = fragment::signature(&format!("fn f<T: {bounds}>()"), edition)?;
             let list = fragment::one::<ast::TypeBoundList>(signature.syntax())?;
-            if let Some(old) = node.children().find_map(ast::TypeBoundList::cast) {
+            let owner = ast::AnyHasTypeBounds::cast(node.clone())
+                .ok_or("selected object has no bounds position")?;
+            if let Some(old) = owner.type_bound_list() {
                 editor.replace(old.syntax(), list.syntax());
             } else {
-                if !matches!(
-                    node.kind(),
-                    SyntaxKind::TYPE_PARAM
-                        | SyntaxKind::LIFETIME_PARAM
-                        | SyntaxKind::TRAIT
-                        | SyntaxKind::TYPE_ALIAS
-                ) {
-                    return Err("selected object has no bounds".into());
-                }
                 let anchor = node
                     .children()
                     .filter(|node| {
@@ -411,7 +389,8 @@ impl Selected<'_> {
                             SyntaxKind::NAME
                                 | SyntaxKind::LIFETIME
                                 | SyntaxKind::GENERIC_PARAM_LIST
-                        )
+                        ) || ast::Type::can_cast(node.kind())
+                            && ast::WherePred::can_cast(owner.syntax().kind())
                     })
                     .last()
                     .ok_or("missing bound owner")?;
@@ -430,31 +409,16 @@ impl Selected<'_> {
 
     pub fn set_where_clause(self, clause: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
-            if !matches!(
-                node.kind(),
-                SyntaxKind::FN
-                    | SyntaxKind::STRUCT
-                    | SyntaxKind::ENUM
-                    | SyntaxKind::UNION
-                    | SyntaxKind::TRAIT
-                    | SyntaxKind::IMPL
-                    | SyntaxKind::TYPE_ALIAS
-            ) {
-                return Err("selected object has no where clause".into());
-            }
+            let owner = ast::AnyHasGenericParams::cast(node.clone())
+                .ok_or("selected object has no where clause position")?;
             let signature = fragment::signature(&format!("fn f() {clause}"), edition)?;
-            let new = signature
-                .syntax()
-                .children()
-                .find_map(ast::WhereClause::cast);
-            let old = node.children().find_map(ast::WhereClause::cast);
-            match (old, new) {
+            match (owner.where_clause(), signature.where_clause()) {
                 (Some(old), Some(new)) => editor.replace(old.syntax(), new.syntax()),
                 (Some(old), None) => remove_node(editor, old.syntax()),
                 (None, Some(new)) => {
-                    let anchor = node
+                    let index = node
                         .children_with_tokens()
-                        .find(|element| {
+                        .position(|element| {
                             matches!(
                                 element.kind(),
                                 SyntaxKind::BLOCK_EXPR
@@ -465,10 +429,6 @@ impl Selected<'_> {
                                 || element.kind() == T![=]
                         })
                         .ok_or("missing declaration body")?;
-                    let index = node
-                        .children_with_tokens()
-                        .position(|element| element == anchor)
-                        .ok_or("missing where clause position")?;
                     insert(
                         editor,
                         node,
@@ -487,11 +447,21 @@ impl Selected<'_> {
     pub fn set_type(self, ty: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
             let new = fragment::ty(ty, edition)?;
-            if ast::Type::can_cast(node.kind()) {
-                editor.replace(node, new.syntax());
-            } else {
-                let old = resolve::node_type(node).ok_or("selected object has no declared type")?;
+            if let Some(old) = resolve::node_type(node) {
                 editor.replace(old.syntax(), new.syntax());
+            } else if let Some(pat) = match_ast! {match (resolve::binding_owner(node)) {
+                ast::Param(p) => p.pat(), ast::LetStmt(l) => l.pat(), _ => None,
+            }} {
+                editor.insert_all(
+                    Position::after(pat.syntax()),
+                    vec![
+                        make::token(T![:]).into(),
+                        whitespace(" "),
+                        new.syntax().clone().into(),
+                    ],
+                );
+            } else {
+                return Err("selected object has no type position".into());
             }
             Ok(())
         })
@@ -499,18 +469,21 @@ impl Selected<'_> {
 
     pub fn set_return_type(self, ty: &str) -> Result<()> {
         self.edit(|editor, node, edition| {
-            let function =
-                ast::Fn::cast(node.clone()).ok_or("selected object is not a function")?;
             let signature = fragment::signature(&format!("fn f() -> {ty}"), edition)?;
             let new = signature.ret_type().ok_or("missing return type")?;
-            if let Some(old) = function.ret_type() {
+            if let Some(old) = node.children().find_map(ast::RetType::cast) {
                 editor.replace(old.syntax(), new.syntax());
             } else {
-                let params = function.param_list().ok_or("missing parameters")?;
+                let params = node.children().find_map(ast::ParamList::cast).ok_or("selected object has no return type position")?;
                 editor.insert_all(
                     Position::after(params.syntax()),
                     vec![whitespace(" "), new.syntax().clone().into()],
                 );
+            }
+            if let Some(body) = ast::ClosureExpr::cast(node.clone()).and_then(|c|c.body())
+                && !matches!(&body,ast::Expr::BlockExpr(b) if b.modifier().is_none() && b.label().is_none()) {
+                let block = make::block_expr(std::iter::empty(),Some(body.clone()));
+                editor.replace(body.syntax(),block.syntax());
             }
             Ok(())
         })

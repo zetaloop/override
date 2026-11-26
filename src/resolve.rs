@@ -193,7 +193,17 @@ fn tuple_pattern_bindings(
 }
 
 pub(crate) fn node_type(node: &SyntaxNode) -> Option<ast::Type> {
-    ast::Type::cast(node.clone()).or_else(|| node.children().find_map(ast::Type::cast))
+    ast::Type::cast(node.clone())
+        .or_else(|| binding_owner(node).children().find_map(ast::Type::cast))
+}
+
+pub(crate) fn binding_owner(node: &SyntaxNode) -> SyntaxNode {
+    node.parent()
+        .filter(|p| {
+            ast::Pat::can_cast(node.kind())
+                && matches!(p.kind(), SyntaxKind::PARAM | SyntaxKind::LET_STMT)
+        })
+        .unwrap_or_else(|| node.clone())
 }
 
 pub(crate) fn declarations(source: &Source) -> Vec<(String, Location)> {
