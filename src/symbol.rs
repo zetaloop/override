@@ -1320,10 +1320,7 @@ pub(crate) fn redirect(selected: Selected<'_>, target: &str) -> Result<()> {
     } else {
         let mut found = Vec::<Location>::new();
         for (_, refs) in crate::condition::Case::each(&selected.location.conditions, |case| {
-            let mut source = selected.source.clone();
-            source.world = Some(case.clone());
-            let mut scope = selected.location.clone();
-            scope.world = Some(case.clone());
+            let (source, scope) = selected.source.in_case(&selected.location, case);
             references(&source, &scope, &replacement)
         })? {
             for r in refs {

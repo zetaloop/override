@@ -178,7 +178,10 @@ impl Contract {
         let mut encoded = Vec::new();
         for a in cases {
             let views = a.encode(self)?;
-            let writes = a.macros.project(views.clone(), &[])?;
+            let writes = a
+                .macros
+                .project(views.clone(), &[])
+                .map_err(|e| a.error(e))?;
             for e in &writes {
                 if let Some(old) = common.iter().find(|v| v.token == e.token) {
                     if old != e {
@@ -196,7 +199,7 @@ impl Contract {
         }
         for (a, (views, writes)) in cases.iter().zip(encoded) {
             if writes.len() != common.len() {
-                let projected = a.macros.project(views, &common)?;
+                let projected = a.macros.project(views, &common).map_err(|e| a.error(e))?;
                 for e in &common {
                     if !projected.contains(e)
                         && e.token.parent().is_none_or(|n| {
@@ -221,15 +224,21 @@ impl Contract {
     }
 }
 
+impl Analysis {
+    fn error(&self, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        match &self.world {
+            Some(case) => case.configuration.error(e),
+            None => e,
+        }
+    }
+}
+
 impl Selected<'_> {
     pub fn extract(self, signature: &str, arguments: &[&str]) -> Result<()> {
         let signature = fragment::signature(signature, self.source.edition)?;
         let region = self.extraction_region()?;
         let cases = Case::each(&self.location.conditions, |case| {
-            let mut source = self.source.clone();
-            source.world = Some(case.clone());
-            let mut location = self.location.clone();
-            location.world = Some(case.clone());
+            let (source, location) = self.source.in_case(&self.location, case);
             if !location.available(&location.node) {
                 return Ok(None);
             }
@@ -253,10 +262,7 @@ impl Selected<'_> {
         let mut output = None;
         for (facts, a) in cases {
             for (_, s) in Case::each(&[facts], |case| {
-                let mut source = self.source.clone();
-                source.world = Some(case.clone());
-                let mut location = self.location.clone();
-                location.world = Some(case.clone());
+                let (mut source, location) = self.source.in_case(&self.location, case);
                 Selected {
                     source: &mut source,
                     location,
@@ -265,6 +271,8 @@ impl Selected<'_> {
                 }
                 .extract_one(&signature, arguments, &region, &a, &common, &writes)?;
                 source.world = None;
+                source.module.clone_from(&self.source.module);
+                source.edition = self.source.edition;
                 Ok(source)
             })? {
                 if output.as_ref().is_some_and(|o: &crate::Source| {

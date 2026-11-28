@@ -51,6 +51,7 @@ impl Imports {
             .descendants()
             .any(|n| ast::MacroCall::can_cast(n.kind()))
             .then(|| crate::expand::Scope::new(source, &destination))
+            .transpose()?
             .flatten();
         let has_locals = has_locals || scope.is_some();
         Ok(Self {

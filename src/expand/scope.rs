@@ -28,6 +28,11 @@ use ra_ap_syntax::{AstNode, TextRange, TextSize, ast, ast::HasName};
 use salsa::Durability;
 use triomphe::Arc;
 
+mod graph;
+pub(super) use graph::CallGraph;
+#[cfg(feature = "build")]
+pub(super) use graph::{File, Unit};
+
 #[salsa::db]
 #[derive(Clone, Default)]
 struct Db {
@@ -111,57 +116,18 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    pub fn new(source: &Source, owner: &Location) -> Option<Self> {
-        let mut db = Db::default();
-        base_db::set_all_crates_with_durability(&mut db, [], Durability::HIGH);
-        base_db::LibraryRoots::new(&db, Default::default());
-        base_db::LocalRoots::new(&db, Default::default());
-        hir_def::set_expand_proc_attr_macros(&mut db, false);
-        let mut files = FileSet::default();
-        let mut change = FileChange::default();
-        let mut root = None;
-        for (i, file) in source.roots().enumerate() {
-            let id = FileId::from_raw(i as u32);
-            let path = if file.module.is_empty() {
-                root = Some(id);
-                "/lib.rs".into()
-            } else {
-                format!("/{}.rs", file.module.replace("::", "/"))
-            };
-            files.insert(id, VfsPath::new_virtual_path(path));
-            change.change_file(id, Some(file.root.to_string()));
-        }
-        change.set_roots(vec![SourceRoot::new_local(files)]);
-        let mut graph = CrateGraphBuilder::default();
-        let krate = graph.add_crate_root(
-            root.unwrap_or(FileId::from_raw(0)),
-            source.edition(),
-            None,
-            None,
-            source
-                .world
-                .as_ref()
-                .map_or_else(Default::default, |c| c.options("")),
-            None,
-            Default::default(),
-            CrateOrigin::Local {
-                repo: None,
-                name: None,
-            },
-            vec![],
-            TargetKind::Lib {
-                is_proc_macro: false,
-            },
-            Arc::new(base_db::AbsPathBuf::assert_utf8(
-                std::env::current_dir().ok()?,
-            )),
-            Arc::new(CrateWorkspaceData {
-                target: Err("source has no compilation target".into()),
-                toolchain: None,
-            }),
-        );
-        change.set_crate_graph(graph);
-        let krate = change.apply(&mut db)?[&krate];
+    pub fn new(source: &Source, owner: &Location) -> EditResult<Option<Self>> {
+        Ok(CallGraph::for_source(source, owner)?.map(|g| g.scope))
+    }
+
+    fn in_file(
+        db: Db,
+        krate: base_db::Crate,
+        caller: base_db::EditionedFileId,
+        owner: &Location,
+        case: Option<std::rc::Rc<crate::condition::Case>>,
+    ) -> Option<Self> {
+        use hir_def::HasModule;
         let mut modules = crate_def_map(&db, krate)
             .modules()
             .map(|(_, m)| m)
@@ -194,12 +160,17 @@ impl Scope {
             }));
             for f in functions {
                 let loc = f.lookup(&db).source(&db);
-                if loc
-                    .file_id
-                    .file_id()
-                    .is_some_and(|id| id.file_id(&db) == FileId::from_raw(0))
-                {
-                    let range = loc.value.syntax().text_range();
+                if loc.file_id.original_file_respecting_includes(&db) == caller {
+                    if case.as_ref().is_some_and(|c| c.has_cargo_site())
+                        && module_path(&db, f.module(&db)) != crate::resolve::module_path(owner)
+                    {
+                        continue;
+                    }
+                    let range = loc
+                        .as_ref()
+                        .map(|f| f.syntax())
+                        .original_file_range_with_macro_call_input(&db)
+                        .range;
                     if range != owner.range() {
                         if range.contains_range(owner.range()) {
                             modules.extend(
@@ -223,7 +194,7 @@ impl Scope {
                         })
                         .collect();
                     return Some(Self {
-                        case: source.world.clone(),
+                        case,
                         db: db.clone(),
                         owner,
                         file: loc.file_id,
@@ -237,7 +208,8 @@ impl Scope {
 
     pub fn macro_declaration(&self, range: TextRange) -> Option<TextRange> {
         let db = &self.db;
-        let syntax = self.file.parse_or_expand(db);
+        let source = self.file.original_file_respecting_includes(db);
+        let syntax = source.parse(db).syntax_node();
         if !syntax.text_range().contains_range(range) {
             return None;
         }
@@ -245,12 +217,26 @@ impl Scope {
             .covering_element(range)
             .ancestors()
             .find_map(ast::MacroCall::cast)?;
-        let (_, map) = Body::with_source_map(db, self.owner);
-        let id = map.expansion(InFile::new(self.file, &call))?;
+        let id = self.call_id(&call)?;
         let def = id.loc(db).def.ast_id();
         let file = def.either(|a| a.file_id, |a| a.file_id);
         let original = file.original_call_node(db)?;
-        (original.file_id.file_id(db) == FileId::from_raw(0)).then(|| original.value.text_range())
+        (original.file_id == source).then(|| original.value.text_range())
+    }
+
+    fn call_id(&self, call: &ast::MacroCall) -> Option<hir_expand::MacroCallId> {
+        let db = &self.db;
+        let (_, map) = Body::with_source_map(db, self.owner);
+        if self.file.file_id().is_some() {
+            return map.expansion(InFile::new(self.file, call));
+        }
+        let file = self.file.original_file_respecting_includes(db);
+        map.expansions().find_map(|(ast, id)| {
+            let node = ast.value.to_node(&ast.file_id.parse_or_expand(db));
+            let origin = InFile::new(ast.file_id, node.syntax())
+                .original_file_range_with_macro_call_input(db);
+            (origin.file_id == file && origin.range == call.syntax().text_range()).then_some(*id)
+        })
     }
 
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
@@ -267,7 +253,7 @@ impl Scope {
             for id in map[map.root_module_id()].scope.all_macro_calls() {
                 let file = hir_expand::HirFileId::from(id);
                 if let Some(origin) = file.original_call_node(db)
-                    && origin.file_id.file_id(db) == FileId::from_raw(0)
+                    && Some(origin.file_id) == self.file.file_id()
                 {
                     found.extend(
                         file.parse_or_expand(db)
@@ -317,17 +303,17 @@ impl Scope {
         helper: TextRange,
         calls: &[Location],
     ) -> EditResult<Option<(&'static str, TextRange)>> {
-        let scope = Self::new(source, caller).ok_or_else(|| {
+        let scope = Self::new(source, caller)?.ok_or_else(|| {
             format!("cannot resolve `{name}` in the enclosing function after macro expansion")
         })?;
         scope.observe(at, name, false);
         let db = &scope.db;
         let (_, map) = Body::with_source_map(db, scope.owner);
-        let file = base_db::EditionedFileId::new(db, FileId::from_raw(0), source.edition());
+        let file = scope.file;
         let mut macros = super::Macros::default();
         for site in calls {
             let mut pending = vec![InFile::new(
-                file.into(),
+                file,
                 ast::MacroCall::cast(site.node.clone()).unwrap(),
             )];
             while let Some(call) = pending.pop() {
@@ -376,7 +362,7 @@ impl Scope {
             if src
                 .file_id
                 .file_id()
-                .is_some_and(|id| id.file_id(db) == FileId::from_raw(0))
+                .is_some_and(|id| Some(id) == scope.file.file_id())
                 && src.value.syntax().text_range() == helper
             {
                 return Ok(None);
@@ -476,7 +462,7 @@ impl Scope {
         };
         let original = |file: hir_expand::HirFileId| {
             file.original_call_node(db)
-                .filter(|n| n.file_id.file_id(db) == FileId::from_raw(0))
+                .filter(|n| Some(n.file_id) == self.file.file_id())
                 .map(|n| n.value.text_range())
         };
         if let Some(import) = import {
@@ -485,7 +471,7 @@ impl Scope {
                 ImportOrGlob::Glob(i) => (i.use_, i.idx),
             };
             let src = u.child_source(db);
-            if src.file_id.original_file(db).file_id(db) != FileId::from_raw(0) {
+            if Some(src.file_id.original_file(db)) != self.file.file_id() {
                 return None;
             }
             return Some(Reference {
@@ -502,9 +488,11 @@ impl Scope {
 
 impl crate::condition::Case {
     pub fn options(&self, owner: &str) -> cfg::CfgOptions {
-        self.facts
+        let mut options: cfg::CfgOptions = self
+            .facts
             .iter()
-            .filter(|((unit, _), v)| unit == owner && **v)
+            .chain(self.fixed.borrow().iter())
+            .filter(|((unit, _), v)| (unit == owner || unit == self.platform(owner)) && **v)
             .filter_map(|((_, text), _)| {
                 let p = ra_ap_syntax::ast::make::cfg_flag(text);
                 match cfg::CfgExpr::parse_from_ast(p) {
@@ -512,7 +500,19 @@ impl crate::condition::Case {
                     _ => None,
                 }
             })
-            .collect()
+            .collect();
+        for flag in ["unix", "windows"] {
+            if self.facts.get(&(
+                self.platform(owner).into(),
+                format!("target_family=\"{flag}\""),
+            )) == Some(&true)
+                && let cfg::CfgExpr::Atom(a) =
+                    cfg::CfgExpr::parse_from_ast(ast::make::cfg_flag(flag))
+            {
+                options.extend([a])
+            }
+        }
+        options
     }
 }
 
@@ -600,4 +600,13 @@ impl Scope {
 
 fn name_path(name: Name) -> Path {
     Path::from_known_path_with_no_generic(ModPath::from_segments(PathKind::Plain, [name]))
+}
+
+fn module_path(db: &Db, module: hir_def::ModuleId) -> String {
+    let mut names = std::iter::successors(Some(module), |m| m.containing_module(db))
+        .filter_map(|m| m.name(db))
+        .map(|n| n.as_str().to_owned())
+        .collect::<Vec<_>>();
+    names.reverse();
+    names.join("::")
 }

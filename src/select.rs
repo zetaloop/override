@@ -244,10 +244,11 @@ impl Selector {
             let mut found = Vec::<Location>::new();
             for scope in scopes {
                 for (facts, locations) in crate::condition::Case::each(&scope.conditions, |case| {
-                    let mut source = source.clone();
-                    source.world = Some(case.clone());
-                    let mut location = scope.clone();
-                    location.world = Some(case.clone());
+                    #[cfg(all(feature = "build", feature = "expand"))]
+                    if !case.discover(source)? {
+                        return Ok(Vec::new());
+                    }
+                    let (source, location) = source.in_case(scope, case);
                     let mut matches = self.resolve(&source, &[location])?;
                     for m in &mut matches {
                         if m.symbol.is_some() {
@@ -258,6 +259,8 @@ impl Selector {
                 })? {
                     for mut location in locations {
                         location.world = None;
+                        location.module.clone_from(&scope.module);
+                        location.edition = scope.edition;
                         location.conditions = vec![facts.clone()];
                         if !found.iter_mut().any(|m| m.merge(&location)) {
                             found.push(location)

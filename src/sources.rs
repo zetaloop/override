@@ -18,6 +18,8 @@ const OWNER: &str = "Source directory prepared by override.\n";
 const MARKER: &str = ".override-source";
 
 pub struct Sources {
+    #[cfg(feature = "expand")]
+    target: Option<Target>,
     package: Package,
     directory: PathBuf,
     edition: Edition,
@@ -201,6 +203,8 @@ impl Package {
             }
         }
         Ok(Sources {
+            #[cfg(feature = "expand")]
+            target: None,
             package: self.clone(),
             directory: destination,
             edition: self.edition()?,
@@ -221,6 +225,10 @@ impl Sources {
             return Err("target belongs to a different package".into());
         }
         self.edition = edition(target.edition)?;
+        #[cfg(feature = "expand")]
+        {
+            self.target = Some(target.clone());
+        }
         Ok(self)
     }
 
@@ -230,7 +238,23 @@ impl Sources {
     }
 
     pub fn read(&self, relative: impl AsRef<Path>) -> Result<Source> {
-        Source::parse(&fs::read_to_string(self.path(relative)?)?, self.edition)
+        Ok(self.source(&self.path(relative)?)?.1)
+    }
+    fn source(&self, path: &Path) -> Result<(String, Source)> {
+        let original = fs::read_to_string(path)?;
+        let source = Source::parse(&original, self.edition)?;
+        #[cfg(feature = "expand")]
+        let source = {
+            let mut s = source;
+            s.input = Some(Input {
+                package: self.package.clone(),
+                target: self.target.clone(),
+                directory: self.directory.clone(),
+                file: path.strip_prefix(&self.directory)?.into(),
+            });
+            s
+        };
+        Ok((original, source))
     }
 
     pub fn edit(
@@ -239,8 +263,7 @@ impl Sources {
         edit: impl FnOnce(&mut Source) -> Result<()>,
     ) -> Result<()> {
         let path = self.path(relative)?;
-        let original = fs::read_to_string(&path)?;
-        let mut source = Source::parse(&original, self.edition)?;
+        let (original, mut source) = self.source(&path)?;
         edit(&mut source).map_err(|error| format!("{}: {error}", path.display()))?;
         let edited = source.to_string();
         if edited != original {
@@ -267,4 +290,13 @@ fn relative_path(path: &Path) -> Result<()> {
         return Err(format!("expected a relative package path, got {}", path.display()).into());
     }
     Ok(())
+}
+
+#[cfg(feature = "expand")]
+#[derive(Clone)]
+pub(crate) struct Input {
+    pub package: Package,
+    pub target: Option<Target>,
+    pub directory: PathBuf,
+    pub file: PathBuf,
 }

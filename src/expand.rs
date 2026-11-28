@@ -17,6 +17,8 @@ use crate::{
 };
 
 mod builtin;
+#[cfg(feature = "build")]
+pub(crate) mod cargo;
 mod project;
 mod scope;
 pub(crate) use scope::Scope;
@@ -60,6 +62,7 @@ struct Expansion {
 }
 
 struct View {
+    graph_call: Option<hir_expand::MacroCallId>,
     parent: usize,
     depth: usize,
     site: Location,
@@ -71,6 +74,7 @@ struct View {
 
 #[derive(Default)]
 pub(crate) struct Macros {
+    graph: Option<scope::CallGraph>,
     db: salsa::DatabaseImpl,
     definitions: Vec<Location>,
     views: Vec<View>,
@@ -324,7 +328,45 @@ impl Macros {
             )
             .into());
         }
-        let binding = self.resolve(source, parent, at, &path)?;
+        #[cfg(feature = "build")]
+        let mounted = source.input.is_some();
+        #[cfg(not(feature = "build"))]
+        let mounted = false;
+        if self.graph.is_none() && (mounted || !source.dependencies.is_empty()) {
+            self.graph = scope::CallGraph::for_source(source, at)?;
+        }
+        let graph_parent = parent.checked_sub(1).and_then(|i| self.views[i].graph_call);
+        let hit = self.graph.as_ref().and_then(|g| {
+            g.binding(
+                graph_parent,
+                parent == 0,
+                call,
+                self.origin(parent, path.syntax().text_range())
+                    .unwrap_or(at),
+            )
+        });
+        let (mut binding, graph_call) = match hit {
+            Some(hit) => hit,
+            None => (self.resolve(source, parent, at, &path)?, None),
+        };
+        if self.graph.is_some() && !resolve::path_name(&path).starts_with("$crate::") {
+            let (routes, _) = symbol::scoped(
+                &self.definitions,
+                at,
+                self.parents(parent),
+                &resolve::path_name(&path),
+                Namespace::Macro,
+            );
+            if let [route] = routes.as_slice() {
+                binding.imports.clone_from(&route.imports);
+                if route.unresolved.is_none()
+                    && route.declaration.krate == binding.declaration.krate
+                    && route.declaration.range() == binding.declaration.range()
+                {
+                    binding.declaration = route.declaration.clone();
+                }
+            }
+        }
         if let Some(imports) = imports.as_deref_mut()
             && !resolve::path_name(&path).starts_with("$crate::")
         {
@@ -419,6 +461,7 @@ impl Macros {
             })?;
         }
         self.views.push(View {
+            graph_call,
             parent,
             depth,
             site: at.clone(),

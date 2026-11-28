@@ -100,60 +100,177 @@ impl Predicate {
 type Key = (String, String);
 pub(crate) type Facts = BTreeMap<Key, bool>;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Configuration {
+    pub facts: Facts,
+    #[cfg(all(feature = "build", feature = "expand"))]
+    pub site: Option<Rc<crate::expand::cargo::Site>>,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Case {
-    pub facts: Facts,
+    pub configuration: Configuration,
     pub next: RefCell<Option<Key>>,
+    #[cfg(feature = "expand")]
+    pub requested: Rc<RefCell<std::collections::BTreeSet<Key>>>,
+    #[cfg(feature = "expand")]
+    pub fixed: RefCell<Facts>,
+    #[cfg(feature = "expand")]
+    pub impossible: std::cell::Cell<bool>,
+    #[cfg(all(feature = "build", feature = "expand"))]
+    pub sites: std::cell::OnceCell<Vec<Rc<crate::expand::cargo::Site>>>,
+}
+
+impl std::ops::Deref for Case {
+    type Target = Configuration;
+    fn deref(&self) -> &Configuration {
+        &self.configuration
+    }
 }
 
 impl Case {
     pub fn caller_facts(&self) -> BTreeMap<String, bool> {
         self.facts
             .iter()
-            .filter(|((owner, _), _)| owner.is_empty())
+            .filter(|((owner, atom), _)| {
+                (owner.is_empty() || owner == self.platform(""))
+                    && !atom.starts_with("target_triple=")
+            })
             .map(|((_, a), &v)| (a.clone(), v))
             .collect()
     }
+    #[cfg(feature = "expand")]
+    pub fn has_cargo_site(&self) -> bool {
+        #[cfg(feature = "build")]
+        {
+            self.site.is_some()
+        }
+        #[cfg(not(feature = "build"))]
+        {
+            false
+        }
+    }
     pub fn each<T>(
-        scope: &[Facts],
+        scope: &[Configuration],
         mut run: impl FnMut(&Rc<Self>) -> Result<T>,
-    ) -> Result<Vec<(Facts, T)>> {
-        let mut pending = if scope.is_empty() {
-            vec![Facts::new()]
+    ) -> Result<Vec<(Configuration, T)>> {
+        let seeds = if scope.is_empty() {
+            vec![Configuration::default()]
         } else {
             scope.to_vec()
         };
         let mut results = Vec::new();
-        while let Some(facts) = pending.pop() {
-            let case = Rc::new(Self {
-                facts,
+        let mut pending: Vec<Self> = seeds
+            .into_iter()
+            .map(|configuration| Self {
+                configuration,
                 ..Self::default()
+            })
+            .collect();
+        while let Some(seed) = pending.pop() {
+            let case = Rc::new(seed);
+            #[cfg(feature = "expand")]
+            let edges = case.requested.borrow().len();
+            #[cfg(all(feature = "build", feature = "expand"))]
+            let reachable = case.site.as_ref().is_none_or(|site| {
+                for f in &site.target.required_features {
+                    case.require("", format!("feature={f:?}"));
+                }
+                case.enabled("", &site.conditions)
             });
-            let result = run(&case);
+            #[cfg(not(all(feature = "build", feature = "expand")))]
+            let reachable = true;
+            let result = reachable.then(|| run(&case));
+            #[cfg(all(feature = "build", feature = "expand"))]
+            if let Some(sites) = case.sites.get()
+                && !sites.is_empty()
+            {
+                pending.extend(sites.iter().map(|site| Self {
+                    configuration: Configuration {
+                        facts: case.facts.clone(),
+                        site: Some(site.clone()),
+                    },
+                    ..Self::default()
+                }));
+                continue;
+            }
+            #[cfg(feature = "expand")]
+            if edges != case.requested.borrow().len() && case.next.borrow().is_none() {
+                pending.push(Self {
+                    configuration: case.configuration.clone(),
+                    requested: case.requested.clone(),
+                    ..Self::default()
+                });
+                continue;
+            }
+            #[cfg(feature = "expand")]
+            if case.impossible.get() {
+                continue;
+            }
             if let Some(key) = case.next.take() {
                 for v in [true, false] {
-                    let mut facts = case.facts.clone();
-                    facts.insert(key.clone(), v);
-                    pending.push(facts);
+                    let mut configuration = case.configuration.clone();
+                    configuration.facts.insert(key.clone(), v);
+                    pending.push(Self {
+                        configuration,
+                        ..Self::default()
+                    });
                 }
-            } else {
-                let value = result.map_err(|err| {
-                    if case.facts.is_empty() {
-                        err
-                    } else {
-                        format!("{}: {err}", case.describe()).into()
-                    }
-                })?;
-                results.push((case.facts.clone(), value));
+            } else if let Some(result) = result {
+                results.push((
+                    case.configuration.clone(),
+                    result.map_err(|e| case.configuration.error(e))?,
+                ));
             }
         }
         Ok(results)
     }
 
+    #[cfg(all(feature = "build", feature = "expand"))]
+    pub fn discover(&self, source: &crate::Source) -> Result<bool> {
+        let Some(input) = &source.input else {
+            return Ok(true);
+        };
+        if self.site.is_some() {
+            return Ok(true);
+        }
+        if self.sites.get().is_none() {
+            let _ = self.sites.set(input.sites(source)?);
+        }
+        Ok(self.sites.get().unwrap().is_empty())
+    }
+
     pub fn enabled(&self, owner: &str, p: &Predicate) -> bool {
         p.eval(&mut |a| {
-            let key = (owner.to_owned(), a.clone());
-            self.facts.get(&key).copied().ok_or(key)
+            let key = self.key(owner, a);
+            #[cfg(feature = "expand")]
+            if let Some(&v) = self.fixed.borrow().get(&key) {
+                return Ok(v);
+            }
+            if let Some(&v) = self.facts.get(&key) {
+                return Ok(v);
+            }
+            if let Some((k, _)) = key.1.split_once('=')
+                && matches!(
+                    k,
+                    "target_arch"
+                        | "target_os"
+                        | "target_env"
+                        | "target_abi"
+                        | "target_endian"
+                        | "target_pointer_width"
+                        | "target_vendor"
+                        | "target_triple"
+                        | "panic"
+                )
+                && self.facts.iter().any(|((unit, atom), v)| {
+                    *v && unit == &key.0
+                        && atom.split_once('=').is_some_and(|(other, _)| other == k)
+                })
+            {
+                return Ok(false);
+            }
+            Err(key)
         })
         .unwrap_or_else(|key| {
             self.next.borrow_mut().get_or_insert(key);
@@ -161,24 +278,72 @@ impl Case {
         })
     }
 
+    pub fn platform(&self, owner: &str) -> &'static str {
+        #[cfg(all(feature = "build", feature = "expand"))]
+        if owner.is_empty()
+            && self
+                .site
+                .as_ref()
+                .is_some_and(|s| s.target.is_custom_build() || s.target.is_proc_macro())
+        {
+            return "host target";
+        }
+        if owner.ends_with(":host") || owner == "host target" {
+            "host target"
+        } else {
+            "target"
+        }
+    }
+    fn key(&self, owner: &str, atom: &str) -> Key {
+        let name = atom.split_once('=').map_or(atom, |(k, _)| k);
+        let atom = match atom {
+            "unix" => "target_family=\"unix\"",
+            "windows" => "target_family=\"windows\"",
+            a => a,
+        };
+        let owner = if name.starts_with("target_") || matches!(name, "unix" | "windows") {
+            self.platform(owner)
+        } else {
+            owner
+        };
+        (owner.into(), atom.into())
+    }
+    #[cfg(feature = "expand")]
+    pub fn require(&self, owner: &str, atom: String) {
+        let key = self.key(owner, &atom);
+        if self.facts.get(&key) == Some(&false) {
+            self.impossible.set(true);
+        }
+        self.fixed.borrow_mut().insert(key, true);
+    }
     pub fn active(&self, owner: &str, node: &SyntaxNode) -> bool {
         node.children()
             .filter_map(ast::Attr::cast)
             .filter_map(|a| Predicate::meta(a.meta()?, &mut |s| s))
             .all(|p| self.enabled(owner, &p))
     }
+}
 
-    pub fn describe(&self) -> String {
-        self.facts
-            .iter()
-            .map(|((owner, atom), value)| {
+impl Configuration {
+    pub fn error(&self, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        #[cfg(all(feature = "build", feature = "expand"))]
+        let site = self.site.as_ref().map(ToString::to_string);
+        #[cfg(not(all(feature = "build", feature = "expand")))]
+        let site = None;
+        let context = site
+            .into_iter()
+            .chain(self.facts.iter().map(|((owner, atom), value)| {
                 if owner.is_empty() {
                     format!("{atom}={value}")
                 } else {
                     format!("{owner}: {atom}={value}")
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+            }))
+            .collect::<Vec<_>>();
+        if context.is_empty() {
+            error
+        } else {
+            format!("{}: {error}", context.join(", ")).into()
+        }
     }
 }

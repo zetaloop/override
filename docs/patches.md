@@ -77,6 +77,10 @@ sources.edit("src/worker.rs", |source| {
 
 `edit` saves the file when the closure succeeds. For other resources, `sources.path("config.txt")?` gives the full path. Source files use the package's Rust edition unless you select a target with `sources.target(target)?`. See [Editing Rust](editing.md) for more ways to select and change code.
 
+With `expand`, extraction follows a dependency's declarative macros through the target's Cargo dependencies. If several targets or modules include the same file through `mod`, `#[path]` or a literal `include!`, extraction uses their respective bindings. The edited file and its sibling modules come from the prepared copy.
+
+For a patch intended only for a build script, `sources.target(upstream.build_script()?)?` selects its crate root and build-dependency aliases. Edits still write to the same file on disk.
+
 ## Publishing related crates
 
 When another generated crate depends on `either`, change its manifest to use `checked-either`. Keeping the dependency key lets its source keep using `either::`:

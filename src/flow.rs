@@ -520,11 +520,18 @@ impl Analysis {
             return Err("? leaves the selected region; enable propagate".into());
         }
         if !options.control_flow
-            && jumps
+            && let Some(jump) = jumps
                 .iter()
-                .any(|jump| !matches!(jump.action, Action::Return) || !tail || container.is_some())
+                .find(|jump| !matches!(jump.action, Action::Return) || !tail || container.is_some())
         {
-            return Err("control flow leaves the selected region; enable control_flow".into());
+            let site = macros.parents(jump.view).last().unwrap_or(&jump.location);
+            return Err(format!(
+                "`{}` at {:?} can {} outside the selected region; enable control_flow",
+                site.node,
+                site.range(),
+                jump.action.expression(None)
+            )
+            .into());
         }
         let mut exits = Vec::<Exit>::new();
         if options.control_flow {

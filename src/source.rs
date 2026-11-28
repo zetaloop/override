@@ -9,6 +9,10 @@ use crate::{Boundary, Result, Selector, flow, fragment, resolve::method::Target,
 
 #[derive(Clone)]
 pub struct Source {
+    #[cfg(feature = "expand")]
+    pub(crate) dependencies: Vec<(String, std::rc::Rc<Source>)>,
+    #[cfg(all(feature = "build", feature = "expand"))]
+    pub(crate) input: Option<crate::sources::Input>,
     pub(crate) world: Option<std::rc::Rc<crate::condition::Case>>,
     pub(crate) root: SyntaxNode,
     pub(crate) edition: Edition,
@@ -20,6 +24,10 @@ pub struct Source {
 impl Source {
     pub fn parse(text: &str, edition: Edition) -> Result<Self> {
         Ok(Self {
+            #[cfg(feature = "expand")]
+            dependencies: Vec::new(),
+            #[cfg(all(feature = "build", feature = "expand"))]
+            input: None,
             world: None,
             root: fragment::file(text, edition)?,
             edition,
@@ -31,6 +39,25 @@ impl Source {
 
     pub fn edition(&self) -> Edition {
         self.edition
+    }
+
+    pub(crate) fn in_case(
+        &self,
+        location: &Location,
+        case: &std::rc::Rc<crate::condition::Case>,
+    ) -> (Self, Location) {
+        let mut source = self.clone();
+        let mut location = location.clone();
+        source.world = Some(case.clone());
+        location.world = Some(case.clone());
+        #[cfg(all(feature = "build", feature = "expand"))]
+        if let Some(site) = &case.site {
+            source.module.clone_from(&site.module);
+            location.module.clone_from(&site.module);
+            location.edition = site.edition;
+            source.edition = site.edition;
+        }
+        (source, location)
     }
 
     pub fn set_module(&mut self, module: &str) -> Result<()> {
@@ -45,6 +72,17 @@ impl Source {
     pub fn add_source(&mut self, module: &str, source: &Source) {
         self.modules
             .push((module.to_owned(), source.root.clone(), source.edition));
+    }
+
+    #[cfg(feature = "expand")]
+    pub fn add_dependency(
+        &mut self,
+        alias: &str,
+        source: impl Into<std::rc::Rc<Self>>,
+    ) -> Result<()> {
+        let name = fragment::name(alias, self.edition)?;
+        self.dependencies.push((name.to_string(), source.into()));
+        Ok(())
     }
 
     pub fn bind_method(&mut self, selector: Selector, target: &str) -> Result<()> {
@@ -295,7 +333,7 @@ impl Selected<'_> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Location {
-    pub conditions: Vec<crate::condition::Facts>,
+    pub conditions: Vec<crate::condition::Configuration>,
     pub world: Option<std::rc::Rc<crate::condition::Case>>,
     pub root: SyntaxNode,
     pub node: SyntaxNode,

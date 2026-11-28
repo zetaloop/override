@@ -29,8 +29,8 @@ impl Scope {
         let call = ast::MacroCall::cast(calls[0].node.clone()).unwrap();
         Err(format!("resolving block-local function `{name}` depends on `{}!` at {:?}; enable the `expand` feature",call.path().ok_or("macro call has no path")?,calls[0].range()).into())
     }
-    pub fn new(_: &Source, _: &Location) -> Option<Self> {
-        None
+    pub fn new(_: &Source, _: &Location) -> Result<Option<Self>> {
+        Ok(None)
     }
     pub fn reference(
         &self,
