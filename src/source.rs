@@ -9,6 +9,7 @@ use crate::{Boundary, Result, Selector, flow, fragment, resolve::method::Target,
 
 #[derive(Clone)]
 pub struct Source {
+    pub(crate) world: Option<std::rc::Rc<crate::condition::Case>>,
     pub(crate) root: SyntaxNode,
     pub(crate) edition: Edition,
     pub(crate) module: String,
@@ -19,6 +20,7 @@ pub struct Source {
 impl Source {
     pub fn parse(text: &str, edition: Edition) -> Result<Self> {
         Ok(Self {
+            world: None,
             root: fragment::file(text, edition)?,
             edition,
             module: String::new(),
@@ -110,6 +112,7 @@ impl Source {
             .map(|(module, node, edition)| {
                 let mut root = Location::root(node.clone(), edition);
                 root.module = module.clone();
+                root.world = self.world.clone();
                 root
             })
     }
@@ -168,7 +171,7 @@ impl Source {
         match matches.as_slice() {
             [location] => {
                 let mut location = location.clone();
-                if location.symbol.is_some() {
+                if location.symbol.is_some() && location.conditions.is_empty() {
                     location.declaration = Some(Box::new(symbol::declaration(self, &location)?));
                 }
                 Ok(location)
@@ -292,6 +295,8 @@ impl Selected<'_> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Location {
+    pub conditions: Vec<crate::condition::Facts>,
+    pub world: Option<std::rc::Rc<crate::condition::Case>>,
     pub root: SyntaxNode,
     pub node: SyntaxNode,
     pub edition: Edition,
@@ -316,6 +321,11 @@ impl PartialEq for Location {
 }
 
 impl Location {
+    pub fn available(&self, node: &SyntaxNode) -> bool {
+        self.world
+            .as_ref()
+            .is_none_or(|w| node.ancestors().all(|n| w.active(&self.krate, &n)))
+    }
     fn into_declaration(self) -> Declaration {
         Declaration {
             location: if self.symbol.is_some() {
@@ -339,6 +349,11 @@ impl Location {
         if self.receiver_of.is_none() {
             self.receiver_of.clone_from(&other.receiver_of);
         }
+        for condition in &other.conditions {
+            if !self.conditions.contains(condition) {
+                self.conditions.push(condition.clone());
+            }
+        }
         true
     }
 
@@ -355,6 +370,8 @@ impl Location {
 
     pub fn root(root: SyntaxNode, edition: Edition) -> Self {
         Self {
+            conditions: Vec::new(),
+            world: None,
             node: root.clone(),
             edition,
             root,
@@ -391,6 +408,8 @@ impl Location {
             parents,
             krate: self.krate.clone(),
             module: self.module.clone(),
+            conditions: self.conditions.clone(),
+            world: self.world.clone(),
             edition: self.edition,
         }
     }

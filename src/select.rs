@@ -17,6 +17,7 @@ pub struct Selector {
 
 #[derive(Clone, Debug)]
 enum Step {
+    Cfg(String),
     Find(Matcher),
     Part(Part),
     Region(Boundary, Boundary),
@@ -97,6 +98,19 @@ pub fn arm(variant: &str) -> Selector {
 }
 
 impl Selector {
+    pub fn cfg(self, predicate: &str) -> Self {
+        self.step(Step::Cfg(predicate.to_owned()))
+    }
+
+    pub(crate) fn conditional(&self) -> bool {
+        self.steps.iter().any(|step| match step {
+            Step::Cfg(_) => true,
+            Step::Has(s) | Step::And(s) | Step::Not(s) | Step::Child(s) => s.conditional(),
+            Step::Or(l, r) => l.conditional() || r.conditional(),
+            Step::Region(a, b) => a.conditional() || b.conditional(),
+            _ => false,
+        })
+    }
     fn step(mut self, step: Step) -> Self {
         self.steps.push(step);
         self
@@ -224,6 +238,35 @@ impl Selector {
     }
 
     pub(crate) fn resolve(&self, source: &Source, scopes: &[Location]) -> Result<Vec<Location>> {
+        if source.world.is_none()
+            && (self.conditional() || scopes.iter().any(|s| !s.conditions.is_empty()))
+        {
+            let mut found = Vec::<Location>::new();
+            for scope in scopes {
+                for (facts, locations) in crate::condition::Case::each(&scope.conditions, |case| {
+                    let mut source = source.clone();
+                    source.world = Some(case.clone());
+                    let mut location = scope.clone();
+                    location.world = Some(case.clone());
+                    let mut matches = self.resolve(&source, &[location])?;
+                    for m in &mut matches {
+                        if m.symbol.is_some() {
+                            m.declaration = Some(Box::new(crate::symbol::declaration(&source, m)?));
+                        }
+                    }
+                    Ok(matches)
+                })? {
+                    for mut location in locations {
+                        location.world = None;
+                        location.conditions = vec![facts.clone()];
+                        if !found.iter_mut().any(|m| m.merge(&location)) {
+                            found.push(location)
+                        }
+                    }
+                }
+            }
+            return Ok(found);
+        }
         let mut current = scopes.to_vec();
         for step in &self.steps {
             let mut next = Vec::new();
@@ -233,6 +276,12 @@ impl Selector {
                     return Err("a symbol must be the final object in a selector".into());
                 }
                 match step {
+                    Step::Cfg(p) => {
+                        let p = crate::condition::Predicate::parse(p, source.edition)?;
+                        if source.world.as_ref().unwrap().enabled(&scope.krate, &p) {
+                            next.push(scope.clone());
+                        }
+                    }
                     Step::Find(matcher) => {
                         let matcher = matcher.prepare(source.edition)?;
                         next.extend(
@@ -327,6 +376,7 @@ impl Selector {
                                 location.node.kind(),
                                 SyntaxKind::PATH_EXPR | SyntaxKind::FIELD_EXPR
                             ) && fragment::spelling(&location.node) == expected
+                                && location.available(&location.node)
                         }) {
                             next.push(scope.clone());
                         }
@@ -353,7 +403,9 @@ impl Selector {
             }
             current.clear();
             for candidate in next {
-                if !current.iter_mut().any(|old| old.merge(&candidate)) {
+                if candidate.available(&candidate.node)
+                    && !current.iter_mut().any(|old| old.merge(&candidate))
+                {
                     current.push(candidate);
                 }
             }

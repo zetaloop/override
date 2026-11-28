@@ -55,12 +55,14 @@ pub(super) fn flow(
     name: &str,
     args: &TopSubtree,
     span: Span,
-) -> Result<TopSubtree> {
+) -> Result<(TopSubtree, bool)> {
     let mut out = TopSubtreeBuilder::new(tt::Delimiter::invisible_spanned(span));
+    let mut reads_tokens = false;
     match name {
         "stringify" | "concat" | "concat_bytes" | "file" | "line" | "column" | "module_path"
         | "cfg" | "env" | "option_env" | "include_str" | "include_bytes" | "compile_error"
         | "log_syntax" | "trace_macros" => {
+            reads_tokens = true;
             out.open(DelimiterKind::Parenthesis, span);
             out.close(span);
         }
@@ -80,6 +82,8 @@ pub(super) fn flow(
             )
             .result()
             .map_err(|e| e.to_string())?;
+            // A failed assertion without a message prints the spelling of the condition.
+            reads_tokens = iter.is_empty() || iter.remaining().iter_flat_tokens().count() == 1;
             out.push(tt::Ident::new("if", span).into());
             out.open(DelimiterKind::Parenthesis, span);
             out.extend_with_tt(condition);
@@ -116,5 +120,5 @@ pub(super) fn flow(
             );
         }
     }
-    Ok(out.build())
+    Ok((out.build(), reads_tokens))
 }

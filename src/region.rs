@@ -17,6 +17,9 @@ pub(crate) enum Edge {
 }
 
 impl Boundary {
+    pub(crate) fn conditional(&self) -> bool {
+        self.selector.conditional()
+    }
     pub(crate) fn new(selector: Selector, edge: Edge) -> Self {
         Self { selector, edge }
     }

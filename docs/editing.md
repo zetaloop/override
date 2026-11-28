@@ -50,6 +50,8 @@ item("run").body().child(root().binding("message"))
 
 `and(query)` keeps objects that also match the second query; `not(query)` excludes them. `or(query)` merges results without duplicates.
 
+`root().cfg(r#"feature = "execute""#).item("run")` searches for `run` in configurations where the current crate enables `execute`. Other features remain unspecified. The condition applies to this selection and its edit; the next query starts with the full source again.
+
 You can also narrow a query by trait, declared type or reference:
 
 ```rust

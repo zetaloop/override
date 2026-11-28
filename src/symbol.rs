@@ -299,6 +299,7 @@ fn textual(context: &Location, expected: &str) -> Vec<Binding> {
             let rules = ast::MacroRules::cast(node.clone())?;
             let location = scope.at(node);
             (resolve::ident(rules.name()?.text()) == resolve::ident(expected)
+                && context.available(rules.syntax())
                 && (whole || location.range().end() <= context.range().start()))
             .then(|| Binding::from(location))
         });
@@ -402,6 +403,7 @@ pub(crate) fn locals(
                 if belongs(parameter.syntax(), namespace)
                     && name(parameter.syntax()).as_deref().map(resolve::ident)
                         == Some(resolve::ident(expected))
+                    && context.available(parameter.syntax())
                 {
                     return Some((context.at(parameter.syntax().clone()), node));
                 }
@@ -511,7 +513,7 @@ pub(crate) fn locals(
                     .find(|binding| {
                         binding.name().is_some_and(|name| {
                             resolve::ident(name.text()) == resolve::ident(expected)
-                        })
+                        }) && context.available(binding.syntax())
                     })
                 {
                     return Some((context.at(binding.syntax().clone()), node));
@@ -619,7 +621,7 @@ pub(crate) fn global(
                 || location.node.kind() == SyntaxKind::VARIANT)
                 && full(location) == text
         })
-        .filter(|location| belongs(&location.node, namespace))
+        .filter(|location| belongs(&location.node, namespace) && context.available(&location.node))
         .cloned()
         .map(Binding::from)
         .collect::<Vec<_>>();
@@ -766,6 +768,7 @@ fn lookup_inner(
                     .parent()
                     .is_some_and(|parent| parent.kind() == SyntaxKind::ASSOC_ITEM_LIST)
                 && name(&location.node).as_deref().map(resolve::ident) == Some(resolve::ident(text))
+                && context.available(&location.node)
         }) {
             let rules = ast::MacroRules::cast(location.node.clone());
             let at_root = scope.node.kind() == SyntaxKind::SOURCE_FILE
@@ -817,13 +820,18 @@ fn lookup_inner(
                     .map(|name| name.text().to_owned())
                     .unwrap_or_else(|| target.rsplit("::").next().unwrap_or("").to_owned());
                 if leaf.star_token().is_some() {
+                    if !context.available(leaf.syntax()) {
+                        continue;
+                    }
                     let path = format!("{target}::{text}");
                     glob.extend(
                         lookup(definitions, &location, &path, namespace, visited)
                             .into_iter()
                             .map(|b| b.imported(&location, text)),
                     );
-                } else if resolve::ident(&alias) == resolve::ident(text) {
+                } else if resolve::ident(&alias) == resolve::ident(text)
+                    && context.available(leaf.syntax())
+                {
                     declared = true;
                     result.extend(
                         lookup(definitions, &location, &target, namespace, visited)
@@ -896,7 +904,7 @@ pub(crate) fn declares_type(source: &Source, scope: &Location, expected: &str) -
             } else {
                 name(&node)
             };
-            if declared.as_deref().is_some_and(same_name) {
+            if declared.as_deref().is_some_and(same_name) && scope.available(&node) {
                 return true;
             }
         }
@@ -911,6 +919,7 @@ pub(crate) fn declares_type(source: &Source, scope: &Location, expected: &str) -
                     |r| r.name().map(|n| n.to_string()),
                 );
                 if alias.as_deref().is_some_and(same_name)
+                    && scope.available(leaf.syntax())
                     && lookup(
                         definitions.get_or_insert_with(|| {
                             resolve::declarations(source)
@@ -1140,6 +1149,9 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
         .filter(|f| f.param_list().is_some_and(|p| p.self_param().is_some()))
         .and_then(|f| f.name());
     for location in scope.descendants() {
+        if !location.available(&location.node) {
+            continue;
+        }
         if let Some(call) = ast::MethodCallExpr::cast(location.node.clone()) {
             let Some(name) = call.name_ref() else {
                 continue;
@@ -1295,9 +1307,6 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
             result.push(location);
         }
     }
-    if result.is_empty() {
-        return Err("selected scope has no resolved references to the symbol".into());
-    }
     Ok(result)
 }
 
@@ -1306,7 +1315,28 @@ pub(crate) fn redirect(selected: Selected<'_>, target: &str) -> Result<()> {
         return Err("symbol redirection has no insertion or extraction options".into());
     }
     let replacement = fragment::path(target, selected.source.edition)?;
-    let mut references = references(selected.source, &selected.location, &replacement)?;
+    let mut references = if selected.location.conditions.is_empty() {
+        references(selected.source, &selected.location, &replacement)?
+    } else {
+        let mut found = Vec::<Location>::new();
+        for (_, refs) in crate::condition::Case::each(&selected.location.conditions, |case| {
+            let mut source = selected.source.clone();
+            source.world = Some(case.clone());
+            let mut scope = selected.location.clone();
+            scope.world = Some(case.clone());
+            references(&source, &scope, &replacement)
+        })? {
+            for r in refs {
+                if !found.iter().any(|old| old.same(&r)) {
+                    found.push(r)
+                }
+            }
+        }
+        found
+    };
+    if references.is_empty() {
+        return Err("selected scope has no resolved references to the symbol".into());
+    }
     references.sort_by_key(|location| std::cmp::Reverse(location.range().start()));
     let mut source = selected.source.clone();
     for reference in references {

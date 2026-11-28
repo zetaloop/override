@@ -445,6 +445,7 @@ dependencies = [
  "cargo_metadata",
  "flate2",
  "override-base-db",
+ "override-cfg",
  "override-format",
  "override-hir-def",
  "override-hir-expand",

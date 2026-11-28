@@ -1,0 +1,283 @@
+use super::{Analysis, Contract, Edit, camel};
+use crate::{Result, Selected, condition::Case, fragment};
+use ra_ap_syntax::{TextRange, ast, ast::HasName};
+use std::collections::BTreeMap;
+
+type Terms = BTreeMap<String, bool>;
+
+// A caller cfg can distinguish cases only when their caller-visible facts disagree.
+fn guard(cases: &[&Analysis], present: impl Fn(&Analysis) -> bool) -> Option<String> {
+    let (yes, no): (Vec<&Analysis>, _) = cases.iter().copied().partition(|a| present(a));
+    if no.is_empty() {
+        return Some(String::new());
+    }
+    let disjoint = |term: &Terms| {
+        no.iter().all(|a| {
+            term.iter()
+                .any(|(k, v)| a.facts.get(k).is_some_and(|w| w != v))
+        })
+    };
+    let mut terms = Vec::<Terms>::new();
+    for a in yes {
+        let mut term = a.facts.clone();
+        if !disjoint(&term) {
+            return None;
+        }
+        for (k, &v) in &a.facts {
+            term.remove(k);
+            if !disjoint(&term) {
+                term.insert(k.clone(), v);
+            }
+        }
+        if !terms.contains(&term) {
+            terms.push(term)
+        }
+    }
+    fn join(op: &str, mut strings: Vec<String>) -> String {
+        if strings.len() == 1 {
+            strings.pop().unwrap()
+        } else {
+            format!("{op}({})", strings.join(", "))
+        }
+    }
+    Some(join(
+        "any",
+        terms
+            .into_iter()
+            .map(|t| {
+                join(
+                    "all",
+                    t.into_iter()
+                        .map(|(a, v)| if v { a } else { format!("not({a})") })
+                        .collect(),
+                )
+            })
+            .collect(),
+    ))
+}
+
+fn attribute(condition: String) -> String {
+    if condition.is_empty() {
+        condition
+    } else {
+        format!("#[cfg({condition})] ")
+    }
+}
+
+fn choose(cases: &[&Analysis], value: impl Fn(&Analysis) -> String) -> Result<String> {
+    let mut choices = Vec::new();
+    for a in cases {
+        let s = value(a);
+        if !choices.contains(&s) {
+            choices.push(s)
+        }
+    }
+    let last = choices.pop().expect("at least one extraction case");
+    if choices.is_empty() {
+        return Ok(last);
+    }
+    let mut arms = Vec::new();
+    for s in choices {
+        let g = guard(cases, |a| value(a) == s)
+            .ok_or("these alternatives cannot be distinguished by a cfg in the calling crate")?;
+        arms.push(format!("{g} => {{ {s} }}"));
+    }
+    arms.push(format!("_ => {{ {last} }}"));
+    Ok(format!("::core::cfg_select!({})", arms.join(", ")))
+}
+
+impl Contract {
+    fn from_cases(signature: &ast::Fn, cases: &[&Analysis]) -> Result<Self> {
+        let mut common = Self {
+            name: format!(
+                "{}Exit",
+                camel(
+                    signature
+                        .name()
+                        .ok_or("extracted function has no name")?
+                        .text()
+                )
+            ),
+            ..Self::default()
+        };
+        let mut uses = Vec::new();
+        for a in cases {
+            for exit in &a.exits {
+                if let Some(e) = common
+                    .exits
+                    .iter()
+                    .find(|e| e.matches(&exit.action, &exit.target))
+                {
+                    if e.ty != exit.ty {
+                        return Err(format!(
+                            "exit type depends on cfg: {:?} or {:?}",
+                            e.ty, exit.ty
+                        )
+                        .into());
+                    }
+                } else {
+                    common.exits.push(exit.clone())
+                }
+            }
+            if let Some(c) = &a.container {
+                if common.container.as_ref().is_some_and(|old| old != c) {
+                    return Err("propagation has different return containers under cfg".into());
+                }
+                common.container = Some(c.clone());
+            }
+            for u in &a.uses {
+                if !uses.contains(u) {
+                    uses.push(u.clone());
+                }
+            }
+        }
+        for u in uses {
+            let g = guard(cases, |a| a.uses.contains(&u)).ok_or_else(|| {
+                format!("the import `{u}` depends on a condition outside the calling crate")
+            })?;
+            let attr = attribute(g);
+            common.uses.push(if u.starts_with(attr.trim_end()) {
+                u
+            } else {
+                format!("{attr}{u}")
+            });
+        }
+        if let [exit] = common.exits.as_slice() {
+            common.ty = exit.ty.clone().unwrap_or_else(|| "()".into())
+        } else if !common.exits.is_empty() {
+            for e in &mut common.exits {
+                e.guard = attribute(
+                    guard(cases, |a| {
+                        a.exits.iter().any(|j| j.matches(&e.action, &e.target))
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+            common.ty = choose(cases, |a| {
+                let types = common
+                    .exits
+                    .iter()
+                    .filter(|e| {
+                        e.guard.is_empty()
+                            || a.exits.iter().any(|j| j.matches(&e.action, &e.target))
+                    })
+                    .filter_map(|e| e.ty.as_deref())
+                    .collect::<Vec<_>>();
+                if types.is_empty() {
+                    common.name.clone()
+                } else {
+                    format!("{}<{}>", common.name, types.join(", "))
+                }
+            })?;
+        }
+        Ok(common)
+    }
+
+    fn writes(&self, cases: &[&Analysis]) -> Result<Vec<(TextRange, String)>> {
+        let mut common = Vec::<Edit>::new();
+        let mut encoded = Vec::new();
+        for a in cases {
+            let views = a.encode(self)?;
+            let writes = a.macros.project(views.clone(), &[])?;
+            for e in &writes {
+                if let Some(old) = common.iter().find(|v| v.token == e.token) {
+                    if old != e {
+                        return Err(format!(
+                            "conditional exits need different edits at {:?}",
+                            e.token.text_range()
+                        )
+                        .into());
+                    }
+                } else {
+                    common.push(e.clone())
+                }
+            }
+            encoded.push((views, writes));
+        }
+        for (a, (views, writes)) in cases.iter().zip(encoded) {
+            if writes.len() != common.len() {
+                let projected = a.macros.project(views, &common)?;
+                for e in &common {
+                    if !projected.contains(e)
+                        && e.token.parent().is_none_or(|n| {
+                            a.world
+                                .as_ref()
+                                .is_none_or(|w| n.ancestors().all(|n| w.active("", &n)))
+                        })
+                    {
+                        return Err(format!(
+                            "conditional edits disagree at {:?}",
+                            e.token.text_range()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(common
+            .into_iter()
+            .map(|e| (e.token.text_range(), e.text()))
+            .collect())
+    }
+}
+
+impl Selected<'_> {
+    pub fn extract(self, signature: &str, arguments: &[&str]) -> Result<()> {
+        let signature = fragment::signature(signature, self.source.edition)?;
+        let region = self.extraction_region()?;
+        let cases = Case::each(&self.location.conditions, |case| {
+            let mut source = self.source.clone();
+            source.world = Some(case.clone());
+            let mut location = self.location.clone();
+            location.world = Some(case.clone());
+            if !location.available(&location.node) {
+                return Ok(None);
+            }
+            Ok(Some(Analysis::new(
+                &source, &location, &region, &signature, &self.flow,
+            )?))
+        })?;
+        let cases = cases
+            .into_iter()
+            .filter_map(|(c, a)| Some((c, a?)))
+            .collect::<Vec<_>>();
+        if cases.is_empty() {
+            let a = Analysis::new(self.source, &self.location, &region, &signature, &self.flow)?;
+            let common = Contract::from_cases(&signature, &[&a])?;
+            let writes = common.writes(&[&a])?;
+            return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
+        }
+        let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
+        let common = Contract::from_cases(&signature, &analyses)?;
+        let writes = common.writes(&analyses)?;
+        let mut output = None;
+        for (facts, a) in cases {
+            for (_, s) in Case::each(&[facts], |case| {
+                let mut source = self.source.clone();
+                source.world = Some(case.clone());
+                let mut location = self.location.clone();
+                location.world = Some(case.clone());
+                Selected {
+                    source: &mut source,
+                    location,
+                    flow: self.flow.clone(),
+                    position: self.position.clone(),
+                }
+                .extract_one(&signature, arguments, &region, &a, &common, &writes)?;
+                source.world = None;
+                Ok(source)
+            })? {
+                if output.as_ref().is_some_and(|o: &crate::Source| {
+                    o.root != s.root && o.to_string() != s.to_string()
+                }) {
+                    return Err(
+                        "conditional declarations require different helper or call syntax".into(),
+                    );
+                }
+                output = Some(s);
+            }
+        }
+        *self.source = output.ok_or("no active extraction context")?;
+        Ok(())
+    }
+}

@@ -2,88 +2,18 @@ use std::collections::HashMap;
 
 use ra_ap_syntax::{AstNode, SyntaxNode, ast};
 
-use crate::{Result, Source, fragment, source::Location};
+use crate::{Result, Source, condition::Predicate, source::Location};
 
-#[derive(PartialEq)]
-enum Condition {
-    Rest,
-    Flag(usize),
-    All(Vec<Self>),
-    Any(Vec<Self>),
-    Not(Box<Self>),
-}
+type Condition = Predicate<Option<usize>>;
 
 impl Condition {
-    fn predicate(p: ast::CfgPredicate, flag: &mut impl FnMut(String) -> usize) -> Self {
-        match &p {
-            ast::CfgPredicate::CfgAtom(atom) if atom.true_token().is_some() => Self::All(vec![]),
-            ast::CfgPredicate::CfgAtom(atom) if atom.false_token().is_some() => Self::Any(vec![]),
-            ast::CfgPredicate::CfgComposite(c) => {
-                let mut parts = c.cfg_predicates().map(|p| Self::predicate(p, flag));
-                match c.keyword().as_ref().map(|k| k.text()) {
-                    Some("all") => return Self::All(parts.collect()),
-                    Some("any") => return Self::Any(parts.collect()),
-                    Some("not") => {
-                        if let Some(p) = parts.next() {
-                            return Self::Not(Box::new(p));
-                        }
-                    }
-                    _ => {}
-                }
-                Self::Flag(flag(fragment::spelling(p.syntax())))
-            }
-            _ => Self::Flag(flag(fragment::spelling(p.syntax()))),
-        }
-    }
-
-    fn meta(meta: ast::Meta, flag: &mut impl FnMut(String) -> usize) -> Option<Self> {
-        match meta {
-            ast::Meta::CfgMeta(c) => Some(Self::predicate(c.cfg_predicate()?, flag)),
-            ast::Meta::CfgAttrMeta(c) => {
-                let inner = c
-                    .metas()
-                    .filter_map(|m| Self::meta(m, flag))
-                    .collect::<Vec<_>>();
-                if inner.is_empty() {
-                    return None;
-                }
-                Some(Self::Any(vec![
-                    Self::Not(Box::new(Self::predicate(c.cfg_predicate()?, flag))),
-                    Self::All(inner),
-                ]))
-            }
-            _ => None,
-        }
-    }
-
     fn enabled(&self, facts: &[Flag], unknown: &mut Option<usize>) -> Option<bool> {
-        match self {
-            Self::Rest => Some(false),
-            Self::Flag(i) => {
-                let fact = &facts[*i];
-                if fact.value.is_none() && fact.shared {
-                    *unknown = Some(*i);
-                }
-                fact.value
-            }
-            Self::Not(p) => p.enabled(facts, unknown).map(|v| !v),
-            Self::Any(parts) | Self::All(parts) => {
-                let any = matches!(self, Self::Any(_));
-                let mut result = Some(!any);
-                let mut relevant = None;
-                for p in parts {
-                    match p.enabled(facts, &mut relevant) {
-                        Some(v) if v == any => return Some(any),
-                        None => result = None,
-                        _ => {}
-                    }
-                }
-                if result.is_none() && relevant.is_some() {
-                    *unknown = relevant;
-                }
-                result
-            }
-        }
+        self.eval(&mut |i| match *i {
+            None => Ok(false),
+            Some(i) => facts[i].value.ok_or(facts[i].shared.then_some(i)),
+        })
+        .inspect_err(|i| *unknown = unknown.or(*i))
+        .ok()
     }
 }
 
@@ -119,7 +49,7 @@ fn feasible<const N: usize>(
         };
         let (pmin, pmax) = counts(p);
         let (amin, amax) = counts(a);
-        if pmin > amax && !a.contains(&Condition::Rest) || amin > pmax {
+        if pmin > amax && !a.contains(&Condition::Atom(None)) || amin > pmax {
             return false;
         }
     }
@@ -153,13 +83,28 @@ pub(super) fn corresponding(
                 .filter_map(|a| a.meta())
                 .filter_map(|m| {
                     Condition::meta(m, &mut |name| {
-                        *names
-                            .entry((external, name))
-                            .and_modify(|i| facts[*i].shared = true)
-                            .or_insert_with(|| {
-                                facts.push(Flag::default());
-                                facts.len() - 1
-                            })
+                        let owner = if external {
+                            &declaration.krate
+                        } else {
+                            &call.krate
+                        };
+                        let value = source.world.as_ref().and_then(|c| {
+                            (!external || !owner.is_empty())
+                                .then(|| c.facts.get(&(owner.clone(), name.clone())).copied())
+                                .flatten()
+                        });
+                        Some(
+                            *names
+                                .entry((external, name))
+                                .and_modify(|i| facts[*i].shared = true)
+                                .or_insert_with(|| {
+                                    facts.push(Flag {
+                                        value,
+                                        ..Flag::default()
+                                    });
+                                    facts.len() - 1
+                                }),
+                        )
                     })
                 })
                 .collect(),
@@ -175,7 +120,7 @@ pub(super) fn corresponding(
         .iter()
         .map(|a| {
             if ast::RestPat::can_cast(a.kind()) {
-                Condition::Rest
+                Condition::Atom(None)
             } else {
                 condition(a, false)
             }

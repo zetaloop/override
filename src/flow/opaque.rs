@@ -94,7 +94,7 @@ impl Macros {
         .into())
     }
 
-    pub fn project(self, edits: Vec<Vec<Edit>>) -> Result<Vec<Edit>> {
+    pub fn project(&self, edits: Vec<Vec<Edit>>, _: &[Edit]) -> Result<Vec<Edit>> {
         Ok(edits.into_iter().next().unwrap_or_default())
     }
 }

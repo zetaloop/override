@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use ra_ap_syntax::{
-    AstNode, SyntaxElement, SyntaxKind, SyntaxNode, T,
+    AstNode, SyntaxElement, SyntaxKind, SyntaxNode, T, TextRange,
     ast::{
         self, HasGenericArgs, HasGenericParams, HasName, HasTypeBounds, HasVisibility,
         edit::AstNodeEdit, make,
@@ -1007,7 +1007,50 @@ impl Selected<'_> {
         })
     }
 
-    pub fn extract(mut self, signature: &str, arguments: &[&str]) -> Result<()> {
+    pub(crate) fn extraction_region(&self) -> Result<Vec<SyntaxElement>> {
+        let function = self
+            .location
+            .ancestors()
+            .into_iter()
+            .find_map(ast::Fn::cast)
+            .ok_or("extraction requires an enclosing function")?;
+        let node = &self.location.node;
+        let target = ast::MatchArm::cast(node.clone())
+            .and_then(|arm| arm.expr())
+            .map_or_else(|| node.clone(), |expression| expression.syntax().clone());
+        let node = &target;
+        let function_body = function
+            .body()
+            .and_then(|body| body.stmt_list())
+            .ok_or("function has no body")?;
+        let region = if let Some(region) = &self.location.region {
+            region.clone()
+        } else if node == function.syntax() {
+            block_contents(&function_body)?
+        } else if let Some(block) = ast::BlockExpr::cast(node.clone())
+            && block.modifier().is_none()
+        {
+            let list = block.stmt_list().ok_or("block has no statements")?;
+            block_contents(&list)?
+        } else {
+            let statement = node
+                .parent()
+                .filter(|parent| ast::ExprStmt::can_cast(parent.kind()))
+                .unwrap_or_else(|| node.clone());
+            vec![statement.into()]
+        };
+        Ok(after_inner_attrs(&region).to_vec())
+    }
+
+    pub(crate) fn extract_one(
+        mut self,
+        generated: &ast::Fn,
+        arguments: &[&str],
+        region: &[SyntaxElement],
+        analysis: &flow::Analysis,
+        contract: &flow::Contract,
+        writes: &[(TextRange, String)],
+    ) -> Result<()> {
         let function = self
             .location
             .ancestors()
@@ -1015,7 +1058,7 @@ impl Selected<'_> {
             .find_map(ast::Fn::cast)
             .ok_or("extraction requires an enclosing function")?;
         let anchor = self.location.at(function.syntax().clone()).range().start();
-        let selected_region = self.location.region.take();
+        self.location.region = None;
         let location = self.location.clone();
         let mut source = self.source.clone();
         let (generated, declaration, local_call) = Selected {
@@ -1029,7 +1072,7 @@ impl Selected<'_> {
                 .and_then(|arm| arm.expr())
                 .map_or_else(|| node.clone(), |expression| expression.syntax().clone());
             let node = &target;
-            let generated = fragment::signature(signature, edition)?;
+
             let name = generated.name().ok_or("extracted function has no name")?;
             let container = location
                 .at(function.syntax().clone())
@@ -1082,34 +1125,13 @@ impl Selected<'_> {
             } else {
                 format!("self::{name}")
             };
-            let call = extraction_call(&location, &function, &generated, &path, arguments)?;
+            let call = extraction_call(&location, &function, generated, &path, arguments)?;
             let dot = matches!(call, ast::Expr::MethodCallExpr(_));
             let call = if generated.async_token().is_some() {
                 make::expr_await(call)
             } else {
                 call
             };
-            let function_body = function
-                .body()
-                .and_then(|body| body.stmt_list())
-                .ok_or("function has no body")?;
-            let region = if let Some(region) = selected_region {
-                region
-            } else if node == function.syntax() {
-                block_contents(&function_body)?
-            } else if let Some(block) = ast::BlockExpr::cast(node.clone())
-                && block.modifier().is_none()
-            {
-                let list = block.stmt_list().ok_or("block has no statements")?;
-                block_contents(&list)?
-            } else {
-                let statement = node
-                    .parent()
-                    .filter(|parent| ast::ExprStmt::can_cast(parent.kind()))
-                    .unwrap_or_else(|| node.clone());
-                vec![statement.into()]
-            };
-            let region = after_inner_attrs(&region);
             let tail = region::tail(region);
             let expression = tail || region::expression(region);
             let first = region
@@ -1143,22 +1165,15 @@ impl Selected<'_> {
                     })
                     .collect()
             };
-            let transformed = flow::extract(
-                self.source,
-                &location,
-                region,
-                tail,
-                &generated,
-                call,
-                self.flow,
-            )?;
+            let transformed =
+                analysis.render(edition, region, generated, call, contract, writes)?;
             let indentation = first
                 .as_node()
                 .map(fragment::indentation)
                 .unwrap_or_else(|| fragment::indentation(node));
             let call = ast::Expr::cast(fragment::indent(transformed.call.syntax(), &indentation))
                 .ok_or("generated call is not an expression")?;
-            let (body_editor, generated) = SyntaxEditor::with_ast_node(&generated);
+            let (body_editor, generated) = SyntaxEditor::with_ast_node(generated);
             body_editor.insert_all(
                 Position::first_child_of(generated.syntax()),
                 inherited(&list, ""),
@@ -1244,8 +1259,7 @@ impl Selected<'_> {
             });
             Ok((generated, declaration, local_call))
         })?;
-        let mut root = Location::root(source.root.clone(), source.edition);
-        root.module = source.module.clone();
+        let root = source.roots().next().unwrap();
         let location = root
             .descendants()
             .into_iter()
@@ -1304,8 +1318,7 @@ impl Selected<'_> {
         }
         if let Some(declaration) = declaration {
             let owner = owner.ok_or("extracted control-flow type has no declaration scope")?;
-            let mut root = Location::root(source.root.clone(), source.edition);
-            root.module = source.module.clone();
+            let root = source.roots().next().unwrap();
             let location = root
                 .descendants()
                 .into_iter()

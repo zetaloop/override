@@ -24,7 +24,7 @@ use hir_expand::{
     mod_path::{ModPath, PathKind},
     name::Name,
 };
-use ra_ap_syntax::{AstNode, TextRange, TextSize, ast};
+use ra_ap_syntax::{AstNode, TextRange, TextSize, ast, ast::HasName};
 use salsa::Durability;
 use triomphe::Arc;
 
@@ -103,6 +103,7 @@ impl SourceDatabase for Db {
 }
 
 pub(crate) struct Scope {
+    case: Option<std::rc::Rc<crate::condition::Case>>,
     db: Db,
     owner: DefWithBodyId,
     file: hir_expand::HirFileId,
@@ -137,7 +138,10 @@ impl Scope {
             source.edition(),
             None,
             None,
-            Default::default(),
+            source
+                .world
+                .as_ref()
+                .map_or_else(Default::default, |c| c.options("")),
             None,
             Default::default(),
             CrateOrigin::Local {
@@ -219,6 +223,7 @@ impl Scope {
                         })
                         .collect();
                     return Some(Self {
+                        case: source.world.clone(),
                         db: db.clone(),
                         owner,
                         file: loc.file_id,
@@ -249,6 +254,7 @@ impl Scope {
     }
 
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
+        self.observe(range, name, true);
         let db = &self.db;
         let Some((scope, _)) = self.context(range, &Name::new_root(name)) else {
             return Vec::new();
@@ -314,6 +320,7 @@ impl Scope {
         let scope = Self::new(source, caller).ok_or_else(|| {
             format!("cannot resolve `{name}` in the enclosing function after macro expansion")
         })?;
+        scope.observe(at, name, false);
         let db = &scope.db;
         let (_, map) = Body::with_source_map(db, scope.owner);
         let file = base_db::EditionedFileId::new(db, FileId::from_raw(0), source.edition());
@@ -405,6 +412,7 @@ impl Scope {
     }
 
     pub fn reference(&self, at: TextRange, name: &str, namespace: Namespace) -> Option<Reference> {
+        self.observe(at, name, false);
         let db = &self.db;
         let name = Name::new_root(name.trim_start_matches("r#"));
         let (scope, hygiene) = self.context(at, &name)?;
@@ -489,6 +497,104 @@ impl Scope {
             import: None,
             expansion: Some(original(file)?),
         })
+    }
+}
+
+impl crate::condition::Case {
+    pub fn options(&self, owner: &str) -> cfg::CfgOptions {
+        self.facts
+            .iter()
+            .filter(|((unit, _), v)| unit == owner && **v)
+            .filter_map(|((_, text), _)| {
+                let p = ra_ap_syntax::ast::make::cfg_flag(text);
+                match cfg::CfgExpr::parse_from_ast(p) {
+                    cfg::CfgExpr::Atom(a) => Some(a),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+impl Scope {
+    fn observe(&self, range: TextRange, name: &str, method: bool) {
+        let Some(case) = &self.case else { return };
+        let db = &self.db;
+        let root = self.file.parse_or_expand(db);
+        let Some(site) = root
+            .text_range()
+            .contains_range(range)
+            .then(|| root.covering_element(range))
+        else {
+            return;
+        };
+        let blocks: Vec<_> = site.ancestors().filter_map(ast::StmtList::cast).collect();
+        let (_, map) = Body::with_source_map(db, self.owner);
+        for block in &blocks {
+            for call in block
+                .syntax()
+                .children()
+                .filter_map(crate::symbol::statement_macro)
+            {
+                if map.expansion(InFile::new(self.file, &call)).is_none() {
+                    call.syntax()
+                        .ancestors()
+                        .take_while(|n| n != block.syntax())
+                        .all(|n| case.active("", &n));
+                }
+            }
+        }
+        for (_, id) in map.expansions() {
+            let file = hir_expand::HirFileId::from(*id);
+            let Some(origin) = file.original_call_node(db) else {
+                continue;
+            };
+            if Some(origin.file_id) != self.file.file_id() {
+                continue;
+            }
+            let origin = &origin.value;
+            if !blocks.iter().any(|b| {
+                b.syntax()
+                    .children()
+                    .filter_map(crate::symbol::statement_macro)
+                    .any(|m| m.syntax() == origin)
+            }) {
+                continue;
+            }
+            for n in file.parse_or_expand(db).children() {
+                let relevant = if let Some(u) = ast::Use::cast(n.clone()) {
+                    u.syntax()
+                        .descendants()
+                        .filter_map(ast::UseTree::cast)
+                        .filter(|t| t.use_tree_list().is_none())
+                        .any(|t| {
+                            method
+                                || t.star_token().is_some()
+                                || t.rename().map_or_else(
+                                    || {
+                                        crate::resolve::import_path(&t).rsplit("::").next()
+                                            == Some(name)
+                                    },
+                                    |r| r.name().is_some_and(|n| n.text() == name),
+                                )
+                        })
+                } else if let Some(l) = ast::LetStmt::cast(n.clone()) {
+                    !method
+                        && origin.text_range().end() <= range.start()
+                        && l.pat().is_some_and(|p| {
+                            crate::resolve::pattern_names(&p).iter().any(|n| n == name)
+                        })
+                } else {
+                    !method
+                        && n.children()
+                            .find_map(ast::Name::cast)
+                            .is_some_and(|n| n.text() == name)
+                };
+                if relevant {
+                    case.active("", &n);
+                }
+            }
+        }
     }
 }
 

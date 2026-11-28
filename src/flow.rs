@@ -8,6 +8,7 @@ use crate::{
     Result, Selected, Source, expand::Macros, fragment, resolve, source::Location, symbol,
 };
 
+mod conditional;
 mod imports;
 pub(crate) use imports::{Imports, Reference};
 
@@ -171,6 +172,27 @@ impl Exits {
         inside: usize,
     ) -> Result<()> {
         let kind = node.kind();
+        if (self.track_exits
+            && matches!(
+                kind,
+                SyntaxKind::RETURN_EXPR
+                    | SyntaxKind::TRY_EXPR
+                    | SyntaxKind::BREAK_EXPR
+                    | SyntaxKind::CONTINUE_EXPR
+            )
+            || ast::MacroCall::can_cast(kind)
+            || !self.definitions.is_empty()
+                && matches!(
+                    kind,
+                    SyntaxKind::PATH
+                        | SyntaxKind::METHOD_CALL_EXPR
+                        | SyntaxKind::IDENT_PAT
+                        | SyntaxKind::USE_TREE
+                ))
+            && !site.available(node)
+        {
+            return Ok(());
+        }
         let at = site.at(node.clone());
         if !self.definitions.is_empty() {
             let imports = &mut self.imports;
@@ -296,13 +318,15 @@ impl Exits {
     }
 }
 
+#[derive(Clone)]
 struct Exit {
+    guard: String,
     action: Action,
     target: Location,
     ty: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Container {
     Result(String),
     Option,
@@ -357,9 +381,12 @@ fn exposes<'a>(
 ) -> Result<bool> {
     for n in nodes {
         let exposes = if let Some(call) = symbol::statement_macro(n.clone()) {
+            if !at.available(call.syntax()) {
+                continue;
+            }
             macros.exposes_declarations(source, 0, &at.at(call.syntax().clone()), &call)?
         } else {
-            ast::Item::can_cast(n.kind())
+            ast::Item::can_cast(n.kind()) && at.available(n)
         };
         if exposes {
             return Ok(true);
@@ -368,173 +395,175 @@ fn exposes<'a>(
     Ok(false)
 }
 
-pub(crate) fn extract(
-    source: &Source,
-    location: &Location,
-    region: &[SyntaxElement],
-    tail: bool,
-    signature: &ast::Fn,
-    call: ast::Expr,
-    options: Options,
-) -> Result<Transformed> {
-    let edition = source.edition();
-    let mut scope = location.clone();
-    scope.region = Some(region.to_vec());
-    let list = region
-        .first()
-        .and_then(SyntaxElement::parent)
-        .and_then(ast::StmtList::cast);
-    let direct = tail
-        && options == Options::default()
-        && list
-            .as_ref()
-            .and_then(|l| l.syntax().parent())
-            .and_then(|b| b.parent())
-            .is_some_and(|f| ast::Fn::can_cast(f.kind()));
-    let outside: Vec<_> = list
-        .iter()
-        .flat_map(|list| list.syntax().children())
-        .filter(|n| !scope.contains(&location.at(n.clone())) && !ast::AnyAttr::can_cast(n.kind()))
-        .collect();
-    let mut macros = Macros::default();
-    let split = !outside.is_empty()
-        && exposes(
-            &mut macros,
+#[derive(Default)]
+pub(crate) struct Analysis {
+    macros: Macros,
+    jumps: Vec<Jump>,
+    exits: Vec<Exit>,
+    container: Option<Container>,
+    uses: Vec<String>,
+    retained: Vec<ast::Use>,
+    imports: Vec<(TextRange, String)>,
+    bindings: Vec<(String, ast::Pat)>,
+    facts: std::collections::BTreeMap<String, bool>,
+    world: Option<std::rc::Rc<crate::condition::Case>>,
+    direct: bool,
+}
+
+impl Analysis {
+    pub fn new(
+        source: &Source,
+        location: &Location,
+        region: &[SyntaxElement],
+        signature: &ast::Fn,
+        options: &Options,
+    ) -> Result<Self> {
+        let facts = source
+            .world
+            .as_deref()
+            .map(|c| c.caller_facts())
+            .unwrap_or_default();
+        let edition = source.edition();
+        let tail = crate::region::tail(region);
+        let mut scope = location.clone();
+        scope.region = Some(region.to_vec());
+        let list = region
+            .first()
+            .and_then(SyntaxElement::parent)
+            .and_then(ast::StmtList::cast);
+        let direct = tail
+            && *options == Options::default()
+            && list
+                .as_ref()
+                .and_then(|l| l.syntax().parent())
+                .and_then(|b| b.parent())
+                .is_some_and(|f| ast::Fn::can_cast(f.kind()));
+        let outside: Vec<_> = list
+            .iter()
+            .flat_map(|list| list.syntax().children())
+            .filter(|n| {
+                !scope.contains(&location.at(n.clone())) && !ast::AnyAttr::can_cast(n.kind())
+            })
+            .collect();
+        let mut macros = Macros::default();
+        let split = !outside.is_empty()
+            && exposes(
+                &mut macros,
+                source,
+                location,
+                region.iter().filter_map(SyntaxElement::as_node),
+            )?;
+        if direct && !split && !exposes(&mut macros, source, location, outside.iter())? {
+            return Ok(Self {
+                facts,
+                world: source.world.clone(),
+                direct: true,
+                ..Self::default()
+            });
+        }
+        let tail = tail && options.outputs.is_empty();
+        let mut bindings: Vec<(String, ast::Pat)> = Vec::new();
+        if !options.outputs.is_empty() {
+            let end = region
+                .last()
+                .and_then(SyntaxElement::next_sibling_or_token)
+                .ok_or("output bindings have no enclosing continuation")?;
+            let mut context = location.at(end.parent().ok_or("output bindings have no scope")?);
+            context.region = Some(vec![end]);
+            let definitions = resolve::declarations(source)
+                .into_iter()
+                .map(|(_, location)| location)
+                .collect::<Vec<_>>();
+            for pattern in &options.outputs {
+                let binding = fragment::binding(pattern, edition)?;
+                if binding.ref_token().is_some() || binding.pat().is_some() {
+                    return Err("an output must be a name or mutable binding".into());
+                }
+                let name = binding.name().ok_or("output binding has no name")?;
+                let declaration = symbol::binding(&definitions, &context, name.text())?;
+                if !scope.range().contains_range(declaration.range()) {
+                    return Err(
+                        format!("output `{name}` is declared outside the selected region").into(),
+                    );
+                }
+                bindings.push((name.text().to_owned(), binding.into()));
+            }
+        }
+        let Exits {
+            macros,
+            jumps,
+            tries,
+            mut imports,
+            definitions,
+            ..
+        } = Exits::collect(
             source,
             location,
-            region.iter().filter_map(SyntaxElement::as_node),
+            region,
+            if split { &outside } else { &[] },
+            Imports::new(source, &scope, signature)?,
+            macros,
+            !direct,
         )?;
-    if direct && !split && !exposes(&mut macros, source, location, outside.iter())? {
-        return Ok(Transformed {
-            body: fragment::block(region, edition)?,
-            call,
-            binding: None,
-            return_type: None,
-            declaration: None,
-            retained: Vec::new(),
-        });
-    }
-    let tail = tail && options.outputs.is_empty();
-    let mut bindings: Vec<(String, ast::Pat)> = Vec::new();
-    if !options.outputs.is_empty() {
-        let end = region
-            .last()
-            .and_then(SyntaxElement::next_sibling_or_token)
-            .ok_or("output bindings have no enclosing continuation")?;
-        let mut context = location.at(end.parent().ok_or("output bindings have no scope")?);
-        context.region = Some(vec![end]);
-        let definitions = resolve::declarations(source)
-            .into_iter()
-            .map(|(_, location)| location)
-            .collect::<Vec<_>>();
-        for pattern in &options.outputs {
-            let binding = fragment::binding(pattern, edition)?;
-            if binding.ref_token().is_some() || binding.pat().is_some() {
-                return Err("an output must be a name or mutable binding".into());
-            }
-            let name = binding.name().ok_or("output binding has no name")?;
-            let declaration = symbol::binding(&definitions, &context, name.text())?;
-            if !scope.range().contains_range(declaration.range()) {
-                return Err(
-                    format!("output `{name}` is declared outside the selected region").into(),
-                );
-            }
-            bindings.push((name.text().to_owned(), binding.into()));
-        }
-    }
-    let Exits {
-        macros,
-        jumps,
-        tries,
-        mut imports,
-        definitions,
-        ..
-    } = Exits::collect(
-        source,
-        location,
-        region,
-        if split { &outside } else { &[] },
-        Imports::new(source, &scope, signature)?,
-        macros,
-        !direct,
-    )?;
-    let container = if !tries.is_empty() && options.propagate {
-        let [target] = tries.as_slice() else {
-            return Err("selected region has several external return contexts".into());
+        let container = if !tries.is_empty() && options.propagate {
+            let [target] = tries.as_slice() else {
+                return Err("selected region has several external return contexts".into());
+            };
+            Some(Container::of(source, target)?)
+        } else {
+            None
         };
-        Some(Container::of(source, target)?)
-    } else {
-        None
-    };
-    if !tries.is_empty()
-        && !options.propagate
-        && (!tail || options.control_flow && !jumps.is_empty())
-    {
-        return Err("? leaves the selected region; enable propagate".into());
-    }
-    if !options.control_flow
-        && jumps
-            .iter()
-            .any(|jump| !matches!(jump.action, Action::Return) || !tail || container.is_some())
-    {
-        return Err("control flow leaves the selected region; enable control_flow".into());
-    }
-    let mut exits: Vec<Exit> = Vec::new();
-    let mut edits = Vec::new();
-    let prefix = if region.first().is_some_and(|element| {
-        element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n')
-    }) {
-        String::new()
-    } else {
-        let indentation = region
-            .iter()
-            .find_map(SyntaxElement::as_node)
-            .map(fragment::indentation)
-            .unwrap_or_default();
-        format!("\n{indentation}")
-    };
-    if options.control_flow {
-        for jump in &jumps {
-            let index = if let Some(index) = exits.iter().position(|exit| {
-                std::mem::discriminant(&exit.action) == std::mem::discriminant(&jump.action)
-                    && exit.target.same(&jump.target)
-            }) {
-                index
-            } else {
-                let ty = match &jump.action {
-                    Action::Return => {
-                        let expression = ast::ReturnExpr::cast(jump.location.node.clone())
-                            .and_then(|expression| expression.expr());
-                        Some(
-                            if let Some(ty) = return_type(&jump.target).or_else(|| {
-                                expression.as_ref().and_then(|expression| {
-                                    resolve::value_type(source, &jump.location, expression)
+        if !tries.is_empty()
+            && !options.propagate
+            && (!tail || options.control_flow && !jumps.is_empty())
+        {
+            return Err("? leaves the selected region; enable propagate".into());
+        }
+        if !options.control_flow
+            && jumps
+                .iter()
+                .any(|jump| !matches!(jump.action, Action::Return) || !tail || container.is_some())
+        {
+            return Err("control flow leaves the selected region; enable control_flow".into());
+        }
+        let mut exits = Vec::<Exit>::new();
+        if options.control_flow {
+            for jump in &jumps {
+                if !exits.iter().any(|e| e.matches(&jump.action, &jump.target)) {
+                    let ty = match &jump.action {
+                        Action::Return => {
+                            let expression = ast::ReturnExpr::cast(jump.location.node.clone())
+                                .and_then(|expression| expression.expr());
+                            Some(
+                                if let Some(ty) = return_type(&jump.target).or_else(|| {
+                                    expression.as_ref().and_then(|expression| {
+                                        resolve::value_type(source, &jump.location, expression)
+                                    })
+                                }) {
+                                    ty.to_string()
+                                } else if expression.is_none() {
+                                    "()".to_owned()
+                                } else {
+                                    return Err("return value needs a declared type in its enclosing signature or expression".into());
+                                },
+                            )
+                        }
+                        Action::Break(_) => {
+                            let breaks = jumps
+                                .iter()
+                                .filter(|candidate| {
+                                    matches!(candidate.action, Action::Break(_))
+                                        && candidate.target.same(&jump.target)
                                 })
-                            }) {
-                                ty.to_string()
-                            } else if expression.is_none() {
-                                "()".to_owned()
-                            } else {
-                                return Err("return value needs a declared type in its enclosing signature or expression".into());
-                            },
-                        )
-                    }
-                    Action::Break(_) => {
-                        let breaks = jumps
-                            .iter()
-                            .filter(|candidate| {
-                                matches!(candidate.action, Action::Break(_))
-                                    && candidate.target.same(&jump.target)
-                            })
-                            .map(|candidate| {
-                                (
-                                    candidate,
-                                    ast::BreakExpr::cast(candidate.location.node.clone())
-                                        .and_then(|expression| expression.expr()),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        breaks.iter().find_map(|(candidate, expression)| expression.as_ref().map(|expression| (*candidate, expression)))
+                                .map(|candidate| {
+                                    (
+                                        candidate,
+                                        ast::BreakExpr::cast(candidate.location.node.clone())
+                                            .and_then(|expression| expression.expr()),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            breaks.iter().find_map(|(candidate, expression)| expression.as_ref().map(|expression| (*candidate, expression)))
                             .map(|(candidate, expression)| {
                                 if breaks.iter().any(|(_, expression)| expression.is_none()) {
                                     return Ok("()".to_owned());
@@ -542,296 +571,336 @@ pub(crate) fn extract(
                                 resolve::expected_type(&candidate.target).or_else(|| resolve::value_type(source, &candidate.location, expression))
                                     .map(|ty| ty.to_string()).ok_or("break value needs a declared type in its destination or expression")
                             }).transpose()?
-                    }
-                    Action::Continue(_) => None,
-                };
-                exits.push(Exit {
-                    action: jump.action.clone(),
-                    target: jump.target.clone(),
-                    ty,
-                });
-                exits.len() - 1
-            };
-            edits.push((jump, index));
-        }
-    }
-    let name = format!(
-        "{}Exit",
-        camel(
-            signature
-                .name()
-                .ok_or("extracted function has no name")?
-                .text()
-        )
-    );
-    let declaration = if exits.len() > 1 {
-        let parameters = exits
-            .iter()
-            .filter(|exit| exit.ty.is_some())
-            .map(|exit| format!("{}Value", exit.action.name()))
-            .collect::<Vec<_>>();
-        let generics = if parameters.is_empty() {
-            String::new()
-        } else {
-            format!("<{}>", parameters.join(", "))
-        };
-        let variants = exits
-            .iter()
-            .map(|exit| {
-                let variant = exit.action.name();
-                if exit.ty.is_some() {
-                    format!("{variant}({variant}Value)")
-                } else {
-                    variant
+                        }
+                        Action::Continue(_) => None,
+                    };
+                    exits.push(Exit {
+                        action: jump.action.clone(),
+                        target: jump.target.clone(),
+                        ty,
+                        guard: String::new(),
+                    });
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(",\n    ");
-        let visibility = signature
-            .visibility()
-            .map(|visibility| format!("{visibility} "))
-            .unwrap_or_default();
-        Some(fragment::one::<ast::Enum>(&fragment::file(
-            &format!("{visibility}enum {name}{generics} {{\n    {variants},\n}}"),
-            edition,
-        )?)?)
-    } else {
-        None
-    };
-    let mut views = vec![Vec::new()];
-    for (jump, index) in edits {
-        if views.len() <= jump.view {
-            views.resize_with(jump.view + 1, Vec::new);
-        }
-        let edits = &mut views[jump.view];
-        let exit = &exits[index];
-        let node = &jump.location.node;
-        let keyword = node
-            .children_with_tokens()
-            .filter_map(|e| e.into_token())
-            .find(|t| {
-                matches!(
-                    t.kind(),
-                    ra_ap_syntax::T![return] | ra_ap_syntax::T![break] | ra_ap_syntax::T![continue]
-                )
-            })
-            .ok_or("control-flow expression has no keyword")?;
-        let operand = node.children().find_map(ast::Expr::cast);
-        let variant = if declaration.is_some() {
-            let variant = format!("{name}::{}", exit.action.name());
-            if exit.ty.is_some() {
-                format!("{variant}(#)")
-            } else {
-                variant
             }
-        } else {
-            "#".to_owned()
-        };
-        let wrapped = format!("::core::ops::ControlFlow::Break({variant})");
-        let wrapped = container
-            .as_ref()
-            .map_or_else(|| wrapped.clone(), |container| container.wrap(&wrapped));
-        if let Some(label) = node.children().find_map(ast::Lifetime::cast) {
-            for token in label
-                .syntax()
+        }
+        let mut changes = Vec::new();
+        let retained = imports.partition(region, &mut changes, &definitions)?;
+        Ok(Self {
+            facts,
+            world: source.world.clone(),
+            macros,
+            jumps,
+            exits,
+            container,
+            uses: imports.uses,
+            retained,
+            imports: changes,
+            bindings,
+            direct: false,
+        })
+    }
+
+    fn encode(&self, contract: &Contract) -> Result<Vec<Vec<Edit>>> {
+        let mut views = vec![Vec::new()];
+        for jump in &self.jumps {
+            let Some(exit) = contract
+                .exits
+                .iter()
+                .find(|e| e.matches(&jump.action, &jump.target))
+            else {
+                continue;
+            };
+            if views.len() <= jump.view {
+                views.resize_with(jump.view + 1, Vec::new);
+            }
+            let edits = &mut views[jump.view];
+            let node = &jump.location.node;
+            let keyword = node
                 .children_with_tokens()
                 .filter_map(|e| e.into_token())
-            {
-                Edit::at(edits, token).value.clear();
-            }
-        }
-        if let Some(operand) = operand {
-            if keyword.kind() != ra_ap_syntax::T![return] {
-                Edit::at(edits, keyword).value = "return".to_owned();
-            }
-            let (open, close) = wrapped
-                .split_once('#')
-                .ok_or("exit variant has no value slot")?;
-            let first = operand
-                .syntax()
-                .first_token()
-                .ok_or("exit value has no tokens")?;
-            let last = operand
-                .syntax()
-                .last_token()
-                .ok_or("exit value has no tokens")?;
-            Edit::at(edits, first).before.push_str(open);
-            Edit::at(edits, last).after.insert_str(0, close);
-        } else {
-            Edit::at(edits, keyword).value = format!("return {}", wrapped.replace('#', "()"));
-        }
-    }
-    let mut contents = region.iter().map(ToString::to_string).collect::<String>();
-    let mut edits: Vec<(TextRange, String)> = macros
-        .project(views)?
-        .into_iter()
-        .map(|e| (e.token.text_range(), e.text()))
-        .collect();
-    let retained = imports.partition(region, &mut edits, &definitions)?;
-    let start = region
-        .first()
-        .ok_or("empty extraction region")?
-        .text_range()
-        .start();
-    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start()));
-    for (r, text) in edits {
-        contents.replace_range(std::ops::Range::<usize>::from(r - start), &text);
-    }
-    let uses = imports.uses.join("\n");
-    let body = fragment::expression(&format!("{{{uses}{prefix}{contents}}}"), edition)?;
-    let elements = body
-        .syntax()
-        .children()
-        .find_map(ast::StmtList::cast)
-        .ok_or("extracted body has no statements")?
-        .syntax()
-        .children_with_tokens()
-        .skip(1)
-        .take_while(|element| element.kind() != ra_ap_syntax::T!['}'])
-        .collect::<Vec<_>>();
-    let mut body = fragment::block(&elements, edition)?;
-    let mut output = signature
-        .ret_type()
-        .and_then(|ret| ret.ty())
-        .map(|ty| ty.to_string())
-        .unwrap_or_else(|| "()".to_owned());
-    let block =
-        ast::BlockExpr::cast(body.syntax().clone()).ok_or("extracted body is not a block")?;
-    let list = block
-        .stmt_list()
-        .ok_or("extracted body has no statements")?;
-    let mut value = list
-        .tail_expr()
-        .map(|expression| fragment::indent(expression.syntax(), "").to_string())
-        .unwrap_or_else(|| "()".to_owned());
-    let result = region
-        .iter()
-        .rfind(|element| !element.kind().is_trivia())
-        .and_then(SyntaxElement::as_node)
-        .is_some_and(|node| ast::Expr::can_cast(node.kind()) && !diverges(node));
-    if !bindings.is_empty() {
-        let mut values = Vec::new();
-        if result {
-            values.push(fragment::expression(&value, edition)?);
-        }
-        values.extend(
-            bindings
-                .iter()
-                .map(|(name, _)| fragment::expression(name, edition))
-                .collect::<Result<Vec<_>>>()?,
-        );
-        value = match values.as_slice() {
-            [value] => value.to_string(),
-            _ => make::expr_tuple(values).to_string(),
-        };
-    }
-    let mut call = call.to_string();
-    if !exits.is_empty() {
-        let ty = if declaration.is_some() {
-            let parameters = exits
-                .iter()
-                .filter_map(|exit| exit.ty.as_ref())
-                .cloned()
-                .collect::<Vec<_>>();
-            if parameters.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}<{}>", parameters.join(", "))
-            }
-        } else {
-            exits[0].ty.clone().unwrap_or_else(|| "()".to_owned())
-        };
-        output = format!("::core::ops::ControlFlow<{ty}, {output}>");
-        value = format!("::core::ops::ControlFlow::Continue({value})");
-    }
-    if let Some(container) = &container {
-        output = container.ty(&output);
-        value = container.wrap(&value);
-        call.push('?');
-    }
-    if !exits.is_empty() {
-        let mut arms = vec!["::core::ops::ControlFlow::Continue(value) => value".to_owned()];
-        for exit in &exits {
-            let binding = exit.ty.as_ref().map(|_| "value");
-            let pattern = if declaration.is_some() {
-                let variant = format!("{name}::{}", exit.action.name());
-                if binding.is_some() {
-                    format!("{variant}(value)")
+                .find(|t| {
+                    matches!(
+                        t.kind(),
+                        ra_ap_syntax::T![return]
+                            | ra_ap_syntax::T![break]
+                            | ra_ap_syntax::T![continue]
+                    )
+                })
+                .ok_or("control-flow expression has no keyword")?;
+            let operand = node.children().find_map(ast::Expr::cast);
+            let variant = if contract.exits.len() > 1 {
+                let variant = format!("{}::{}", contract.name, exit.action.name());
+                if exit.ty.is_some() {
+                    format!("{variant}(#)")
                 } else {
                     variant
                 }
-            } else if binding.is_some() {
-                "value".to_owned()
             } else {
-                "()".to_owned()
+                "#".to_owned()
             };
-            arms.push(format!(
-                "::core::ops::ControlFlow::Break({pattern}) => {}",
-                exit.action.expression(binding)
-            ));
+            let wrapped = format!("::core::ops::ControlFlow::Break({variant})");
+            let wrapped = contract
+                .container
+                .as_ref()
+                .map_or_else(|| wrapped.clone(), |container| container.wrap(&wrapped));
+            if let Some(label) = node.children().find_map(ast::Lifetime::cast) {
+                for token in label
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                {
+                    Edit::at(edits, token).value.clear();
+                }
+            }
+            if let Some(operand) = operand {
+                if keyword.kind() != ra_ap_syntax::T![return] {
+                    Edit::at(edits, keyword).value = "return".to_owned();
+                }
+                let (open, close) = wrapped
+                    .split_once('#')
+                    .ok_or("exit variant has no value slot")?;
+                let first = operand
+                    .syntax()
+                    .first_token()
+                    .ok_or("exit value has no tokens")?;
+                let last = operand
+                    .syntax()
+                    .last_token()
+                    .ok_or("exit value has no tokens")?;
+                Edit::at(edits, first).before.push_str(open);
+                Edit::at(edits, last).after.insert_str(0, close);
+            } else {
+                Edit::at(edits, keyword).value = format!("return {}", wrapped.replace('#', "()"));
+            }
         }
-        call = format!("match {call} {{\n    {},\n}}", arms.join(",\n    "));
+        Ok(views)
     }
-    let transformed = !exits.is_empty() || container.is_some();
-    if (transformed || !bindings.is_empty()) && !diverges(block.syntax()) {
-        let (editor, _) = SyntaxEditor::new(body.syntax().clone());
-        let value = fragment::expression(&value, edition)?;
-        let value = fragment::indent(value.syntax(), "    ");
-        if let Some(tail) = list.tail_expr()
-            && (bindings.is_empty() || result)
-        {
-            editor.replace(tail.syntax(), value);
+
+    pub fn render(
+        &self,
+        edition: ra_ap_syntax::Edition,
+        region: &[SyntaxElement],
+        signature: &ast::Fn,
+        call: ast::Expr,
+        contract: &Contract,
+        writes: &[(TextRange, String)],
+    ) -> Result<Transformed> {
+        let exits = &contract.exits;
+        let container = &contract.container;
+        let bindings = &self.bindings;
+        if self.direct && contract.uses.is_empty() && writes.is_empty() {
+            return Ok(Transformed {
+                body: fragment::block(region, edition)?,
+                call,
+                binding: None,
+                return_type: None,
+                declaration: None,
+                retained: Vec::new(),
+            });
+        }
+        let name = &contract.name;
+        let declaration = if exits.len() > 1 {
+            let parameters = exits
+                .iter()
+                .filter(|exit| exit.ty.is_some())
+                .map(|exit| format!("{}{}Value", exit.guard, exit.action.name()))
+                .collect::<Vec<_>>();
+            let generics = if parameters.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", parameters.join(", "))
+            };
+            let variants = exits
+                .iter()
+                .map(|exit| {
+                    let variant = exit.action.name();
+                    if exit.ty.is_some() {
+                        format!("{}{variant}({variant}Value)", exit.guard)
+                    } else {
+                        format!("{}{variant}", exit.guard)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",\n    ");
+            let visibility = signature
+                .visibility()
+                .map(|visibility| format!("{visibility} "))
+                .unwrap_or_default();
+            Some(fragment::one::<ast::Enum>(&fragment::file(
+                &format!("{visibility}enum {name}{generics} {{\n    {variants},\n}}"),
+                edition,
+            )?)?)
         } else {
-            if let Some(tail) = list.tail_expr() {
-                editor.replace(tail.syntax(), make::expr_stmt(tail.clone()).syntax());
-            }
-            let close = list
-                .r_curly_token()
-                .ok_or("extracted body has no closing brace")?;
-            if let Some(space) = close
-                .prev_sibling_or_token()
-                .filter(|element| element.kind() == SyntaxKind::WHITESPACE)
-            {
-                editor.delete(space);
-            }
-            editor.insert_all(
-                Position::before(close),
-                vec![
-                    make::tokens::whitespace("\n    ").into(),
-                    value.into(),
-                    make::tokens::whitespace("\n").into(),
-                ],
-            );
+            None
+        };
+        let prefix = if region.first().is_some_and(|element| {
+            element.kind() == SyntaxKind::WHITESPACE && element.to_string().contains('\n')
+        }) {
+            String::new()
+        } else {
+            let indentation = region
+                .iter()
+                .find_map(SyntaxElement::as_node)
+                .map(fragment::indentation)
+                .unwrap_or_default();
+            format!("\n{indentation}")
+        };
+        let mut contents = region.iter().map(ToString::to_string).collect::<String>();
+        let mut edits = self.imports.clone();
+        edits.extend_from_slice(writes);
+        let start = region
+            .first()
+            .ok_or("empty extraction region")?
+            .text_range()
+            .start();
+        edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start()));
+        for (r, text) in edits {
+            contents.replace_range(std::ops::Range::<usize>::from(r - start), &text);
         }
-        body = ast::Expr::cast(editor.finish().new_root().clone())
-            .ok_or("extracted body is not an expression")?;
-    }
-    let binding = if bindings.is_empty() {
-        None
-    } else if result {
-        let patterns = bindings
+        let uses = contract.uses.join("\n");
+        let body = fragment::expression(&format!("{{{uses}{prefix}{contents}}}"), edition)?;
+        let elements = body
+            .syntax()
+            .children()
+            .find_map(ast::StmtList::cast)
+            .ok_or("extracted body has no statements")?
+            .syntax()
+            .children_with_tokens()
+            .skip(1)
+            .take_while(|element| element.kind() != ra_ap_syntax::T!['}'])
+            .collect::<Vec<_>>();
+        let mut body = fragment::block(&elements, edition)?;
+        let mut output = signature
+            .ret_type()
+            .and_then(|ret| ret.ty())
+            .map(|ty| ty.to_string())
+            .unwrap_or_else(|| "()".to_owned());
+        let block =
+            ast::BlockExpr::cast(body.syntax().clone()).ok_or("extracted body is not a block")?;
+        let list = block
+            .stmt_list()
+            .ok_or("extracted body has no statements")?;
+        let mut value = list
+            .tail_expr()
+            .map(|expression| fragment::indent(expression.syntax(), "").to_string())
+            .unwrap_or_else(|| "()".to_owned());
+        let result = region
             .iter()
-            .map(|(name, _)| format!("_{}", name.trim_start_matches("r#")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        call = format!("match {call} {{ (value, {patterns}) => value }}");
-        None
-    } else {
-        Some(match bindings.as_slice() {
-            [(_, binding)] => binding.clone(),
-            _ => make::tuple_pat(bindings.into_iter().map(|(_, binding)| binding)).into(),
+            .rfind(|element| !element.kind().is_trivia())
+            .and_then(SyntaxElement::as_node)
+            .is_some_and(|node| ast::Expr::can_cast(node.kind()) && !diverges(node));
+        if !bindings.is_empty() {
+            let mut values = Vec::new();
+            if result {
+                values.push(fragment::expression(&value, edition)?);
+            }
+            values.extend(
+                bindings
+                    .iter()
+                    .map(|(name, _)| fragment::expression(name, edition))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            value = match values.as_slice() {
+                [value] => value.to_string(),
+                _ => make::expr_tuple(values).to_string(),
+            };
+        }
+        let mut call = call.to_string();
+        if !exits.is_empty() {
+            let ty = &contract.ty;
+            output = format!("::core::ops::ControlFlow<{ty}, {output}>");
+            value = format!("::core::ops::ControlFlow::Continue({value})");
+        }
+        if let Some(container) = container {
+            output = container.ty(&output);
+            value = container.wrap(&value);
+            call.push('?');
+        }
+        if !exits.is_empty() {
+            let mut arms = vec!["::core::ops::ControlFlow::Continue(value) => value".to_owned()];
+            for exit in exits {
+                let binding = exit.ty.as_ref().map(|_| "value");
+                let pattern = if declaration.is_some() {
+                    let variant = format!("{name}::{}", exit.action.name());
+                    if binding.is_some() {
+                        format!("{variant}(value)")
+                    } else {
+                        variant
+                    }
+                } else if binding.is_some() {
+                    "value".to_owned()
+                } else {
+                    "()".to_owned()
+                };
+                arms.push(format!(
+                    "{}::core::ops::ControlFlow::Break({pattern}) => {}",
+                    exit.guard,
+                    exit.action.expression(binding)
+                ));
+            }
+            call = format!("match {call} {{\n    {},\n}}", arms.join(",\n    "));
+        }
+        let transformed = !exits.is_empty() || container.is_some();
+        if (transformed || !bindings.is_empty()) && !diverges(block.syntax()) {
+            let (editor, _) = SyntaxEditor::new(body.syntax().clone());
+            let value = fragment::expression(&value, edition)?;
+            let value = fragment::indent(value.syntax(), "    ");
+            if let Some(tail) = list.tail_expr()
+                && (bindings.is_empty() || result)
+            {
+                editor.replace(tail.syntax(), value);
+            } else {
+                if let Some(tail) = list.tail_expr() {
+                    editor.replace(tail.syntax(), make::expr_stmt(tail.clone()).syntax());
+                }
+                let close = list
+                    .r_curly_token()
+                    .ok_or("extracted body has no closing brace")?;
+                if let Some(space) = close
+                    .prev_sibling_or_token()
+                    .filter(|element| element.kind() == SyntaxKind::WHITESPACE)
+                {
+                    editor.delete(space);
+                }
+                editor.insert_all(
+                    Position::before(close),
+                    vec![
+                        make::tokens::whitespace("\n    ").into(),
+                        value.into(),
+                        make::tokens::whitespace("\n").into(),
+                    ],
+                );
+            }
+            body = ast::Expr::cast(editor.finish().new_root().clone())
+                .ok_or("extracted body is not an expression")?;
+        }
+        let binding = if bindings.is_empty() {
+            None
+        } else if result {
+            let patterns = bindings
+                .iter()
+                .map(|(name, _)| format!("_{}", name.trim_start_matches("r#")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            call = format!("match {call} {{ (value, {patterns}) => value }}");
+            None
+        } else {
+            Some(match bindings.as_slice() {
+                [(_, binding)] => binding.clone(),
+                _ => make::tuple_pat(bindings.iter().map(|(_, binding)| binding.clone())).into(),
+            })
+        };
+        Ok(Transformed {
+            retained: self.retained.clone(),
+            body,
+            call: fragment::expression(&call, edition)?,
+            binding,
+            return_type: transformed
+                .then(|| fragment::ty(&output, edition))
+                .transpose()?,
+            declaration,
         })
-    };
-    Ok(Transformed {
-        retained,
-        body,
-        call: fragment::expression(&call, edition)?,
-        binding,
-        return_type: transformed
-            .then(|| fragment::ty(&output, edition))
-            .transpose()?,
-        declaration,
-    })
+    }
 }
 
 fn diverges(node: &SyntaxNode) -> bool {
@@ -894,4 +963,20 @@ fn camel(name: &str) -> String {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+impl Exit {
+    fn matches(&self, action: &Action, target: &Location) -> bool {
+        std::mem::discriminant(&self.action) == std::mem::discriminant(action)
+            && self.target.same(target)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Contract {
+    name: String,
+    ty: String,
+    exits: Vec<Exit>,
+    container: Option<Container>,
+    uses: Vec<String>,
 }

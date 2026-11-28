@@ -53,6 +53,7 @@ enum Rule {
 }
 
 struct Expansion {
+    reads_tokens: bool,
     root: SyntaxNode,
     map: SpanMap,
     arm: MatchedArmIndex,
@@ -105,12 +106,17 @@ fn transcribe(
     call: &SyntaxNode,
     site: Span,
 ) -> Result<Expansion> {
+    let mut reads_tokens = false;
     let (output, arm) = match rule {
         Rule::Declarative(rule) => rule
             .expand(db, args, |_| (), MacroCallStyle::FnLike, site)
             .result()
             .map_err(|e| e.to_string())?,
-        Rule::Builtin(name) => (builtin::flow(db, name, args, site)?, None),
+        Rule::Builtin(name) => {
+            let (output, observes) = builtin::flow(db, name, args, site)?;
+            reads_tokens = observes;
+            (output, None)
+        }
     };
     let (parsed, map) =
         syntax_bridge::token_tree_to_syntax_node(&output, entry(call), &mut |ctx| ctx.edition(db));
@@ -119,6 +125,7 @@ fn transcribe(
         return Err(format!("invalid macro expansion: {errors:?}").into());
     }
     Ok(Expansion {
+        reads_tokens,
         root: parsed.syntax_node(),
         map,
         arm,

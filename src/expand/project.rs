@@ -110,13 +110,11 @@ impl View {
 }
 
 impl Macros {
-    pub fn project(self, mut edits: Vec<Vec<Edit>>) -> Result<Vec<Edit>> {
+    pub fn project(&self, mut edits: Vec<Vec<Edit>>, common: &[Edit]) -> Result<Vec<Edit>> {
+        edits.resize_with(self.views.len() + 1, Vec::new);
         while edits.len() > 1 {
             let i = edits.len() - 1;
             let changes = edits.pop().unwrap();
-            if changes.is_empty() {
-                continue;
-            }
             let v = &self.views[i - 1];
             let name = v.site.node.to_string();
             let mut input = Vec::<Edit>::new();
@@ -135,6 +133,39 @@ impl Macros {
                 } else {
                     input.push(projected);
                 }
+            }
+            if !common.is_empty() {
+                for token in tokens(v.input.syntax()) {
+                    let Some(range) = self.source_range(v.parent, token.text_range()) else {
+                        continue;
+                    };
+                    let Some(edit) = common
+                        .iter()
+                        .find(|e| e.token.text_range() == range && e.token.text() == token.text())
+                    else {
+                        continue;
+                    };
+                    let projected = Edit {
+                        token,
+                        ..edit.clone()
+                    };
+                    if let Some(old) = input.iter().find(|old| old.token == projected.token) {
+                        if *old != projected {
+                            return Err(format!("common edit conflicts in {name}").into());
+                        }
+                    } else {
+                        input.push(projected)
+                    }
+                }
+            }
+            if input.is_empty() {
+                continue;
+            }
+            if v.expansion.reads_tokens {
+                return Err(format!(
+                    "rewriting `{name}` changes the tokens observed by the builtin"
+                )
+                .into());
             }
             let parent = v
                 .parent
