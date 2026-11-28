@@ -647,27 +647,14 @@ impl Selected<'_> {
         let end = contents.partition_point(|e| e.text_range().start() < to - scope.offset());
         self.location.region = None;
         self.edit(|editor, _, _| {
-            let before = &contents[..first];
-            let header = before.iter().rposition(|e| {
-                e.as_node()
-                    .and_then(|n| ast::AnyAttr::cast(n.clone()))
-                    .is_some_and(|a| a.kind().is_inner())
-            });
-            let start = header.map_or(0, |i| {
-                i + 1
-                    + usize::from(
-                        before
-                            .get(i + 1)
-                            .is_some_and(|e| e.kind() == SyntaxKind::WHITESPACE),
-                    )
-            });
+            let before = after_inner_attrs(&contents[..first]);
             let after = &contents[end..];
             let spacing = usize::from(
                 after
                     .first()
                     .is_some_and(|e| e.kind() == SyntaxKind::WHITESPACE),
             );
-            for discarded in [&before[start..], &after[spacing..]] {
+            for discarded in [before, &after[spacing..]] {
                 if let (Some(a), Some(b)) = (discarded.first(), discarded.last()) {
                     editor.delete_all(a.clone()..=b.clone());
                 }
@@ -1122,8 +1109,9 @@ impl Selected<'_> {
                     .unwrap_or_else(|| node.clone());
                 vec![statement.into()]
             };
-            let tail = region::tail(&region);
-            let expression = tail || region::expression(&region);
+            let region = after_inner_attrs(&region);
+            let tail = region::tail(region);
+            let expression = tail || region::expression(region);
             let first = region
                 .iter()
                 .find(|element| element.kind() != SyntaxKind::WHITESPACE)
@@ -1132,10 +1120,33 @@ impl Selected<'_> {
                 .iter()
                 .rfind(|element| element.kind() != SyntaxKind::WHITESPACE)
                 .ok_or("selected region is empty")?;
+            let parent = first.parent().ok_or("region has no enclosing scope")?;
+            let mut members = region.iter().filter(|e| !e.kind().is_trivia());
+            let site = match (members.next().and_then(|e| e.as_node()), members.next()) {
+                (Some(n), None) => ast::ExprStmt::cast(n.clone())
+                    .and_then(|s| s.expr())
+                    .map_or_else(|| n.clone(), |e| e.syntax().clone()),
+                _ => parent.clone(),
+            };
+            let contexts = location.at(site).ancestors();
+            let list = function.syntax().parent().ok_or("function has no scope")?;
+            let inherited = |scope: &SyntaxNode, indent: &str| {
+                contexts
+                    .iter()
+                    .take_while(|n| *n != scope)
+                    .flat_map(cfg_attributes)
+                    .flat_map(|a| {
+                        [
+                            a.syntax().clone().into(),
+                            whitespace(&format!("\n{indent}")),
+                        ]
+                    })
+                    .collect()
+            };
             let transformed = flow::extract(
                 self.source,
                 &location,
-                &region,
+                region,
                 tail,
                 &generated,
                 call,
@@ -1148,6 +1159,10 @@ impl Selected<'_> {
             let call = ast::Expr::cast(fragment::indent(transformed.call.syntax(), &indentation))
                 .ok_or("generated call is not an expression")?;
             let (body_editor, generated) = SyntaxEditor::with_ast_node(&generated);
+            body_editor.insert_all(
+                Position::first_child_of(generated.syntax()),
+                inherited(&list, ""),
+            );
             body_editor.replace(
                 generated.body().ok_or("missing generated body")?.syntax(),
                 transformed.body.syntax(),
@@ -1167,16 +1182,15 @@ impl Selected<'_> {
                 }
             }
             let generated = body_editor.finish().new_root().clone();
-            let replacement: SyntaxElement = if let Some(binding) = transformed.binding {
-                make::let_stmt(binding, None, Some(call))
-                    .syntax()
-                    .clone()
-                    .into()
+            let replacement = if let Some(binding) = transformed.binding {
+                make::let_stmt(binding, None, Some(call)).syntax().clone()
             } else if expression {
-                call.syntax().clone().into()
+                call.syntax().clone()
             } else {
-                make::expr_stmt(call).syntax().clone().into()
+                make::expr_stmt(call).syntax().clone()
             };
+            let replacement: SyntaxElement =
+                with_attributes(replacement, inherited(&parent, &indentation)).into();
             let separator = replacement
                 .as_node()
                 .cloned()
@@ -1214,7 +1228,21 @@ impl Selected<'_> {
             replacements.push(replacement);
             replacements.extend(separator.map(SyntaxElement::from));
             editor.replace_all(first.clone()..=last.clone(), replacements);
-            Ok((generated, transformed.declaration, local_call))
+            let declaration = transformed.declaration.map(|declaration| {
+                let scope = if ast::AssocItemList::can_cast(list.kind()) {
+                    list.parent()
+                        .and_then(|p| p.parent())
+                        .unwrap_or_else(|| list.clone())
+                } else {
+                    list.clone()
+                };
+                ast::Enum::cast(with_attributes(
+                    declaration.syntax().clone(),
+                    inherited(&scope, ""),
+                ))
+                .unwrap()
+            });
+            Ok((generated, declaration, local_call))
         })?;
         let mut root = Location::root(source.root.clone(), source.edition);
         root.module = source.module.clone();
@@ -1310,6 +1338,32 @@ impl Selected<'_> {
         *self.source = source;
         Ok(())
     }
+}
+
+fn cfg_attributes(node: &SyntaxNode) -> impl Iterator<Item = ast::Attr> {
+    fn conditional(meta: ast::Meta) -> Option<ast::Meta> {
+        match meta {
+            ast::Meta::CfgMeta(_) => Some(meta),
+            ast::Meta::CfgAttrMeta(attr) => {
+                let mut inner = attr.metas().filter_map(conditional).peekable();
+                inner.peek()?;
+                Some(make::cfg_attr_meta(attr.cfg_predicate()?, inner).into())
+            }
+            _ => None,
+        }
+    }
+    node.children()
+        .filter_map(ast::Attr::cast)
+        .filter_map(|a| conditional(a.meta()?).map(make::attr_outer))
+}
+
+fn with_attributes(node: SyntaxNode, attrs: Vec<SyntaxElement>) -> SyntaxNode {
+    if attrs.is_empty() {
+        return node;
+    }
+    let (editor, root) = SyntaxEditor::new(node);
+    editor.insert_all(Position::first_child_of(&root), attrs);
+    editor.finish().new_root().clone()
 }
 
 fn extraction_call(
@@ -1518,13 +1572,7 @@ fn replace_expression(editor: &SyntaxEditor, node: &SyntaxNode, expression: ast:
         expression
     };
     let replacement = fragment::indent(expression.syntax(), &fragment::indentation(node));
-    let replacement = if attributes.is_empty() {
-        replacement
-    } else {
-        let (editor, root) = SyntaxEditor::new(replacement);
-        editor.insert_all(Position::first_child_of(&root), attributes);
-        editor.finish().new_root().clone()
-    };
+    let replacement = with_attributes(replacement, attributes);
     if let Some(field) = node.parent().and_then(ast::RecordExprField::cast)
         && field.colon_token().is_none()
         && let Some(name) = field.field_name()
@@ -1993,4 +2041,19 @@ fn block_contents(list: &ast::StmtList) -> Result<Vec<SyntaxElement>> {
         .skip(1)
         .take_while(|element| element != &SyntaxElement::Token(close.clone()))
         .collect())
+}
+
+fn after_inner_attrs(elements: &[SyntaxElement]) -> &[SyntaxElement] {
+    let Some(i) = elements.iter().rposition(|e| {
+        e.as_node()
+            .and_then(|n| ast::AnyAttr::cast(n.clone()))
+            .is_some_and(|a| a.kind().is_inner())
+    }) else {
+        return elements;
+    };
+    let rest = &elements[i + 1..];
+    &rest[usize::from(
+        rest.first()
+            .is_some_and(|e| e.kind() == SyntaxKind::WHITESPACE),
+    )..]
 }
