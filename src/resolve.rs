@@ -567,25 +567,364 @@ pub(crate) fn expected_type(location: &Location) -> Option<ast::Type> {
     }
 }
 
+#[derive(Clone)]
+enum GenericBinding {
+    Type(ScopedType),
+    Text(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct ScopedType {
+    pub site: Location,
+    pub ty: ast::Type,
+    env: std::rc::Rc<[(String, GenericBinding)]>,
+}
+
+impl ScopedType {
+    pub fn new(site: &Location, ty: ast::Type) -> Self {
+        Self {
+            site: site.clone(),
+            ty,
+            env: std::rc::Rc::from([]),
+        }
+    }
+
+    pub fn child(&self, ty: ast::Type) -> Self {
+        Self {
+            site: self.site.clone(),
+            ty,
+            env: std::rc::Rc::clone(&self.env),
+        }
+    }
+
+    pub fn resolve(defs: &[Location], input: &Self) -> Self {
+        let mut cur = input.clone();
+        let mut visited = Vec::<(Location, SyntaxNode)>::new();
+        let mut depth = 0usize;
+        while let ast::Type::PathType(ref path_ty) = cur.ty {
+            if depth >= 64 {
+                break;
+            }
+            depth += 1;
+            let Some(path) = path_ty.path() else {
+                break;
+            };
+            let name = path_name(&path);
+            let args = path.segment().and_then(|s| s.generic_arg_list());
+            if args.is_none()
+                && let Some((_, GenericBinding::Type(bound))) =
+                    cur.env.iter().find(|(k, _)| k == &name)
+            {
+                cur = bound.clone();
+                continue;
+            }
+            let bindings = symbol::lookup(
+                defs,
+                &cur.site,
+                &name,
+                Some(Namespace::Type),
+                &mut HashSet::new(),
+            );
+            let [b] = bindings.as_slice() else {
+                break;
+            };
+            if b.unresolved.is_some() {
+                break;
+            }
+            let Some(alias) = ast::TypeAlias::cast(b.declaration.node.clone()) else {
+                break;
+            };
+            let syntax_key = cur.ty.syntax().clone();
+            if visited
+                .iter()
+                .any(|(d, syn)| d.same(&b.declaration) && syn == &syntax_key)
+            {
+                break;
+            }
+            visited.push((b.declaration.clone(), syntax_key));
+            let Some(target) = alias.ty() else {
+                break;
+            };
+            let Some(next_env) = bind_generics(&cur, &b.declaration, path_ty) else {
+                break;
+            };
+            cur = Self {
+                site: b.declaration.clone(),
+                ty: target,
+                env: next_env,
+            };
+        }
+        cur
+    }
+
+    pub fn to_ast(&self, defs: &[Location], target_edition: Edition) -> Option<ast::Type> {
+        fragment::ty(&self.render(defs)?, target_edition).ok()
+    }
+
+    fn render(&self, defs: &[Location]) -> Option<String> {
+        let pairs = self
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let text = match v {
+                    GenericBinding::Type(st) => st.render(defs)?,
+                    GenericBinding::Text(s) => s.clone(),
+                };
+                Some((k.clone(), text))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(type_text_with(defs, &self.site, self.ty.syntax(), &pairs))
+    }
+}
+
+pub(crate) fn scoped_value_type(
+    source: &Source,
+    defs: &[Location],
+    location: &Location,
+    expression: &ast::Expr,
+) -> Option<ScopedType> {
+    if let Some(ty) = expression_type(location, expression) {
+        return Some(ScopedType::new(location, ty));
+    }
+    match expression {
+        ast::Expr::BlockExpr(block) if block.modifier().is_none() => {
+            let tail = block.stmt_list()?.tail_expr()?;
+            scoped_value_type(source, defs, &location.at(tail.syntax().clone()), &tail)
+        }
+        ast::Expr::PrefixExpr(prefix) if prefix.op_kind() == Some(ast::UnaryOp::Deref) => {
+            let inner = prefix.expr()?;
+            deref_type(
+                defs,
+                &scoped_value_type(source, defs, &location.at(inner.syntax().clone()), &inner)?,
+            )
+        }
+        ast::Expr::FieldExpr(field) => {
+            let base = field.expr()?;
+            field_type(
+                defs,
+                &scoped_value_type(source, defs, &location.at(base.syntax().clone()), &base)?,
+                field.name_ref()?.text(),
+            )
+        }
+        ast::Expr::IndexExpr(index) => {
+            let base = index.base()?;
+            index_type(
+                defs,
+                &scoped_value_type(source, defs, &location.at(base.syntax().clone()), &base)?,
+            )
+        }
+        _ => {
+            let declaration = call_declaration(
+                source,
+                &location.at(expression.syntax().clone()),
+                ast::Fn::can_cast,
+            )
+            .ok()?;
+            let ty = ast::Fn::cast(declaration.node.clone())?.ret_type()?.ty()?;
+            Some(ScopedType::new(&declaration, ty))
+        }
+    }
+}
+
 pub(crate) fn value_type(
     source: &Source,
     location: &Location,
     expression: &ast::Expr,
 ) -> Option<ast::Type> {
-    expression_type(location, expression).or_else(|| {
-        let declaration = call_declaration(
-            source,
-            &location.at(expression.syntax().clone()),
-            ast::Fn::can_cast,
-        )
-        .ok()?;
-        let ty = ast::Fn::cast(declaration.node.clone())?.ret_type()?.ty()?;
-        fragment::ty(
-            &type_text(source, &declaration, ty.syntax(), &[]),
-            location.edition,
-        )
-        .ok()
-    })
+    if let Some(ty) = expression_type(location, expression) {
+        return Some(ty);
+    }
+    if let ast::Expr::BlockExpr(block) = expression
+        && block.modifier().is_none()
+    {
+        let tail = block.stmt_list()?.tail_expr()?;
+        return value_type(source, &location.at(tail.syntax().clone()), &tail);
+    }
+    let defs = declarations(source)
+        .into_iter()
+        .map(|(_, at)| at)
+        .collect::<Vec<_>>();
+    scoped_value_type(source, &defs, location, expression)?.to_ast(&defs, location.edition)
+}
+
+fn substitute_token(raw: &str, env: &[(String, GenericBinding)]) -> String {
+    env.iter()
+        .find_map(|(k, v)| match v {
+            GenericBinding::Text(s) if k == raw => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+fn bind_generics(
+    caller: &ScopedType,
+    declaration: &Location,
+    path_ty: &ast::PathType,
+) -> Option<std::rc::Rc<[(String, GenericBinding)]>> {
+    let args = path_ty.path()?.segment()?.generic_arg_list();
+    let Some(generics) = declaration
+        .node
+        .children()
+        .find_map(ast::GenericParamList::cast)
+    else {
+        return args
+            .is_none_or(|l| {
+                l.generic_args()
+                    .all(|a| matches!(a, ast::GenericArg::LifetimeArg(_)))
+            })
+            .then(|| std::rc::Rc::from([]));
+    };
+    let mut actual = args.into_iter().flat_map(|l| l.generic_args()).peekable();
+    let mut env = Vec::<(String, GenericBinding)>::new();
+    for param in generics.generic_params() {
+        let name = param
+            .syntax()
+            .children()
+            .find(|n| matches!(n.kind(), SyntaxKind::NAME | SyntaxKind::LIFETIME))?
+            .to_string();
+        match param {
+            ast::GenericParam::LifetimeParam(_) => {
+                let text = if let Some(ast::GenericArg::LifetimeArg(la)) =
+                    actual.next_if(|a| matches!(a, ast::GenericArg::LifetimeArg(_)))
+                {
+                    let raw = la
+                        .lifetime()
+                        .map_or_else(|| "'_".to_owned(), |lt| lt.to_string());
+                    substitute_token(&raw, &caller.env)
+                } else {
+                    "'_".to_owned()
+                };
+                env.push((name, GenericBinding::Text(text)));
+            }
+            ast::GenericParam::TypeParam(tp) => {
+                let bound = if let Some(arg) = actual.next_if(|a| {
+                    !matches!(
+                        a,
+                        ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::LifetimeArg(_)
+                    )
+                }) {
+                    let ast::GenericArg::TypeArg(ta) = arg else {
+                        return None;
+                    };
+                    caller.child(ta.ty()?)
+                } else {
+                    ScopedType {
+                        site: declaration.clone(),
+                        ty: tp.default_type()?,
+                        env: std::rc::Rc::from(env.as_slice()),
+                    }
+                };
+                env.push((name, GenericBinding::Type(bound)));
+            }
+            ast::GenericParam::ConstParam(cp) => {
+                let text = if let Some(arg) = actual.next_if(|a| {
+                    !matches!(
+                        a,
+                        ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::LifetimeArg(_)
+                    )
+                }) {
+                    substitute_token(&fragment::spelling(arg.syntax()), &caller.env)
+                } else {
+                    substitute_token(&fragment::spelling(cp.default_val()?.syntax()), &env)
+                };
+                env.push((name, GenericBinding::Text(text)));
+            }
+        }
+    }
+    if actual.any(|arg| !matches!(arg, ast::GenericArg::AssocTypeArg(_))) {
+        return None;
+    }
+    Some(std::rc::Rc::from(env))
+}
+
+pub(crate) fn deref_type(defs: &[Location], ty: &ScopedType) -> Option<ScopedType> {
+    let cur = ScopedType::resolve(defs, ty);
+    match &cur.ty {
+        ast::Type::ParenType(paren) => deref_type(defs, &cur.child(paren.ty()?)),
+        ast::Type::RefType(reference) => Some(cur.child(reference.ty()?)),
+        ast::Type::PtrType(pointer) => Some(cur.child(pointer.ty()?)),
+        _ => None,
+    }
+}
+
+pub(crate) fn field_type(defs: &[Location], ty: &ScopedType, field: &str) -> Option<ScopedType> {
+    let cur = ScopedType::resolve(defs, ty);
+    match &cur.ty {
+        ast::Type::ParenType(paren) => field_type(defs, &cur.child(paren.ty()?), field),
+        ast::Type::RefType(reference) => field_type(defs, &cur.child(reference.ty()?), field),
+        ast::Type::TupleType(tuple) => Some(cur.child(tuple.fields().nth(field.parse().ok()?)?)),
+        ast::Type::PathType(path_ty) => {
+            let path = path_ty.path()?;
+            let bindings = symbol::lookup(
+                defs,
+                &cur.site,
+                &path_name(&path),
+                Some(Namespace::Type),
+                &mut HashSet::new(),
+            );
+            let [b] = bindings.as_slice() else {
+                return None;
+            };
+            if b.unresolved.is_some() {
+                return None;
+            }
+            let owner = &b.declaration;
+            let list = crate::select::field_list(&owner.node)?;
+            let declared = if ast::RecordFieldList::can_cast(list.kind()) {
+                list.children()
+                    .filter_map(ast::RecordField::cast)
+                    .find(|candidate| {
+                        candidate
+                            .name()
+                            .is_some_and(|name| ident(name.text()) == ident(field))
+                    })?
+                    .ty()?
+            } else if ast::TupleFieldList::can_cast(list.kind()) {
+                list.children()
+                    .filter_map(ast::TupleField::cast)
+                    .nth(field.parse().ok()?)?
+                    .ty()?
+            } else {
+                return None;
+            };
+            let child_env =
+                bind_generics(&cur, owner, path_ty).unwrap_or_else(|| std::rc::Rc::from([]));
+            if owner
+                .node
+                .children()
+                .filter_map(ast::GenericParamList::cast)
+                .flat_map(|l| l.type_or_const_params())
+                .filter_map(|p| p.syntax().children().find_map(ast::Name::cast))
+                .any(|param| {
+                    !child_env.iter().any(|(k, _)| k == param.text())
+                        && declared
+                            .syntax()
+                            .descendants_with_tokens()
+                            .filter_map(|e| e.into_token())
+                            .any(|tok| tok.text() == param.text())
+                })
+            {
+                return None;
+            }
+            Some(ScopedType {
+                site: owner.clone(),
+                ty: declared,
+                env: child_env,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn index_type(defs: &[Location], ty: &ScopedType) -> Option<ScopedType> {
+    let cur = ScopedType::resolve(defs, ty);
+    match &cur.ty {
+        ast::Type::ParenType(paren) => index_type(defs, &cur.child(paren.ty()?)),
+        ast::Type::RefType(reference) => index_type(defs, &cur.child(reference.ty()?)),
+        ast::Type::ArrayType(array) => Some(cur.child(array.ty()?)),
+        ast::Type::SliceType(slice) => Some(cur.child(slice.ty()?)),
+        _ => None,
+    }
 }
 
 pub(crate) fn type_shape(
@@ -698,11 +1037,20 @@ pub(crate) fn type_text(
     node: &SyntaxNode,
     substitutions: &[(String, String)],
 ) -> String {
-    let imports = imports(context);
     let definitions = declarations(source)
         .into_iter()
         .map(|(_, at)| at)
         .collect::<Vec<_>>();
+    type_text_with(&definitions, context, node, substitutions)
+}
+
+fn type_text_with(
+    definitions: &[Location],
+    context: &Location,
+    node: &SyntaxNode,
+    substitutions: &[(String, String)],
+) -> String {
+    let imports = imports(context);
     let generics = context
         .ancestors()
         .into_iter()
@@ -789,7 +1137,7 @@ pub(crate) fn type_text(
                 return name.to_owned();
             }
             let bindings = symbol::lookup(
-                &definitions,
+                definitions,
                 context,
                 name,
                 Some(Namespace::Type),
@@ -824,7 +1172,7 @@ pub(crate) fn type_text(
         .collect()
 }
 
-fn call_declaration(
+pub(crate) fn call_declaration(
     source: &Source,
     location: &Location,
     kind: impl Fn(SyntaxKind) -> bool,
