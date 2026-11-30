@@ -8,8 +8,13 @@ use crate::{
     Result, Selected, Source, expand::Macros, fragment, resolve, source::Location, symbol,
 };
 
+#[cfg(feature = "expand")]
+mod capture;
 mod conditional;
 mod imports;
+
+#[cfg(feature = "expand")]
+mod invocation;
 pub(crate) use imports::{Imports, Reference};
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -179,6 +184,7 @@ impl Exits {
                     | SyntaxKind::TRY_EXPR
                     | SyntaxKind::BREAK_EXPR
                     | SyntaxKind::CONTINUE_EXPR
+                    | SyntaxKind::AWAIT_EXPR
             )
             || ast::MacroCall::can_cast(kind)
             || !self.definitions.is_empty()
@@ -231,11 +237,33 @@ impl Exits {
             let (expanded, root) =
                 self.macros
                     .expand(source, view, &at, &call, Some(&mut self.imports))?;
-            return self.visit(source, &at, expanded, &root, ancestors, inside);
+            self.visit(source, &at, expanded, &root, ancestors, inside)?;
+
+            if view == 0 && self.track_exits {
+                self.macros.record(expanded, at);
+            }
+            return Ok(());
         }
         let outer = ancestors.len() - inside;
+
+        if self.track_exits
+            && kind == SyntaxKind::AWAIT_EXPR
+            && view != 0
+            && ancestors
+                .iter()
+                .rev()
+                .find(|(_, n)| {
+                    ast::Fn::can_cast(n.kind())
+                        || ast::ClosureExpr::can_cast(n.kind())
+                        || ast::BlockExpr::cast(n.clone())
+                            .is_some_and(|b| b.async_token().is_some())
+                })
+                .is_some_and(|(v, _)| *v == 0)
+        {
+            self.macros.crossing(view, node);
+        }
         if self.track_exits && matches!(kind, SyntaxKind::RETURN_EXPR | SyntaxKind::TRY_EXPR) {
-            let (index, (_, target)) = ancestors
+            let (index, (target_view, target)) = ancestors
                 .iter()
                 .enumerate()
                 .rev()
@@ -248,6 +276,10 @@ impl Exits {
                         })
                 })
                 .ok_or("exit has no enclosing return context")?;
+
+            if view != 0 && *target_view == 0 && (kind == SyntaxKind::TRY_EXPR || index >= outer) {
+                self.macros.crossing(view, node);
+            }
             if index < outer {
                 let target = site.at(target.clone());
                 if kind == SyntaxKind::TRY_EXPR {
@@ -270,7 +302,7 @@ impl Exits {
                 .children()
                 .find_map(ast::Lifetime::cast)
                 .map(|label| label.to_string());
-            let (index, (_, target)) = ancestors
+            let (index, (target_view, target)) = ancestors
                 .iter()
                 .enumerate()
                 .rev()
@@ -295,6 +327,10 @@ impl Exits {
                     }
                 })
                 .ok_or("loop exit has no enclosing destination")?;
+
+            if view != 0 && *target_view == 0 {
+                self.macros.crossing(view, node);
+            }
             if index < outer {
                 let action = if kind == SyntaxKind::BREAK_EXPR {
                     Action::Break(label)
@@ -397,6 +433,7 @@ fn exposes<'a>(
 
 #[derive(Default)]
 pub(crate) struct Analysis {
+    #[cfg(feature = "expand")]
     macros: Macros,
     jumps: Vec<Jump>,
     exits: Vec<Exit>,
@@ -407,6 +444,7 @@ pub(crate) struct Analysis {
     bindings: Vec<(String, ast::Pat)>,
     facts: std::collections::BTreeMap<String, bool>,
     world: Option<std::rc::Rc<crate::condition::Case>>,
+    used: String,
     direct: bool,
 }
 
@@ -592,9 +630,26 @@ impl Analysis {
         }
         let mut changes = Vec::new();
         let retained = imports.partition(region, &mut changes, &definitions)?;
+        let mut used = String::new();
+        append_sources(source, &mut used);
+        #[cfg(all(feature = "build", feature = "expand"))]
+        if source.input.is_some()
+            && let Some(r) = region.first().map(|e| e.text_range())
+            && let Some(owner) = location.ancestors().into_iter().find_map(ast::Fn::cast)
+            && let Ok(Some(s)) =
+                crate::expand::Scope::new(source, &location.at(owner.syntax().clone()))
+        {
+            let mut probe = "value".to_owned();
+            while s.has_value(r, &probe) {
+                used.push(' ');
+                used.push_str(&probe);
+                probe.insert(0, '_');
+            }
+        }
         Ok(Self {
             facts,
             world: source.world.clone(),
+            #[cfg(feature = "expand")]
             macros,
             jumps,
             exits,
@@ -603,6 +658,7 @@ impl Analysis {
             retained,
             imports: changes,
             bindings,
+            used,
             direct: false,
         })
     }
@@ -635,21 +691,7 @@ impl Analysis {
                 })
                 .ok_or("control-flow expression has no keyword")?;
             let operand = node.children().find_map(ast::Expr::cast);
-            let variant = if contract.exits.len() > 1 {
-                let variant = format!("{}::{}", contract.name, exit.action.name());
-                if exit.ty.is_some() {
-                    format!("{variant}(#)")
-                } else {
-                    variant
-                }
-            } else {
-                "#".to_owned()
-            };
-            let wrapped = format!("::core::ops::ControlFlow::Break({variant})");
-            let wrapped = contract
-                .container
-                .as_ref()
-                .map_or_else(|| wrapped.clone(), |container| container.wrap(&wrapped));
+            let wrapped = contract.wrap_exit(exit, "#");
             if let Some(label) = node.children().find_map(ast::Lifetime::cast) {
                 for token in label
                     .syntax()
@@ -823,19 +865,34 @@ impl Analysis {
             value = container.wrap(&value);
             call.push('?');
         }
+        let mut used = self.used.clone();
+        used.push_str(&signature.to_string());
+        for u in &contract.uses {
+            used.push_str(u);
+        }
+        let fresh = |base: &str| {
+            let mut candidate = base.to_owned();
+            while used.contains(&candidate) {
+                candidate.insert(0, '_');
+            }
+            candidate
+        };
+        let val = fresh("value");
         if !exits.is_empty() {
-            let mut arms = vec!["::core::ops::ControlFlow::Continue(value) => value".to_owned()];
+            let mut arms = vec![format!(
+                "::core::ops::ControlFlow::Continue({val}) => {val}"
+            )];
             for exit in exits {
-                let binding = exit.ty.as_ref().map(|_| "value");
+                let binding = exit.ty.as_ref().map(|_| val.as_str());
                 let pattern = if declaration.is_some() {
                     let variant = format!("{name}::{}", exit.action.name());
                     if binding.is_some() {
-                        format!("{variant}(value)")
+                        format!("{variant}({val})")
                     } else {
                         variant
                     }
                 } else if binding.is_some() {
-                    "value".to_owned()
+                    val.clone()
                 } else {
                     "()".to_owned()
                 };
@@ -886,10 +943,10 @@ impl Analysis {
         } else if result {
             let patterns = bindings
                 .iter()
-                .map(|(name, _)| format!("_{}", name.trim_start_matches("r#")))
+                .map(|(name, _)| fresh(&format!("_{}", name.trim_start_matches("r#"))))
                 .collect::<Vec<_>>()
                 .join(", ");
-            call = format!("match {call} {{ (value, {patterns}) => value }}");
+            call = format!("match {call} {{ ({val}, {patterns}) => {val} }}");
             None
         } else {
             Some(match bindings.as_slice() {
@@ -986,4 +1043,33 @@ pub(crate) struct Contract {
     exits: Vec<Exit>,
     container: Option<Container>,
     uses: Vec<String>,
+}
+
+impl Contract {
+    fn wrap_exit(&self, exit: &Exit, operand: &str) -> String {
+        let value = if self.exits.len() == 1 {
+            operand.into()
+        } else {
+            let variant = format!("{}::{}", self.name, exit.action.name());
+            if exit.ty.is_some() {
+                format!("{variant}({operand})")
+            } else {
+                variant
+            }
+        };
+        let jump = format!("::core::ops::ControlFlow::Break({value})");
+        self.container
+            .as_ref()
+            .map_or_else(|| jump.clone(), |c| c.wrap(&jump))
+    }
+}
+
+pub(super) fn append_sources(source: &Source, out: &mut String) {
+    for r in source.roots() {
+        out.push_str(&r.node.to_string());
+    }
+    #[cfg(feature = "expand")]
+    for (_, dep) in &source.dependencies {
+        append_sources(dep, out);
+    }
 }

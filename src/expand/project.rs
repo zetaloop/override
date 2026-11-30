@@ -6,6 +6,7 @@ use syntax_bridge::{DocCommentDesugarMode, SpanMapper};
 
 use super::{GENERATED, INPUT, Macros, Origin, View, tokens, transcribe};
 use crate::{Result, flow::Edit};
+use std::ops::Range;
 
 const INSERTED: u32 = 3;
 
@@ -110,11 +111,18 @@ impl View {
 }
 
 impl Macros {
-    pub fn project(&self, mut edits: Vec<Vec<Edit>>, common: &[Edit]) -> Result<Vec<Edit>> {
-        edits.resize_with(self.views.len() + 1, Vec::new);
-        while edits.len() > 1 {
-            let i = edits.len() - 1;
-            let changes = edits.pop().unwrap();
+    pub fn project_call(
+        &self,
+        group: Range<usize>,
+        edits: &[Vec<Edit>],
+        common: &[Edit],
+    ) -> Result<Vec<Edit>> {
+        let mut subtree: Vec<_> = group
+            .clone()
+            .map(|i| edits.get(i).cloned().unwrap_or_default())
+            .collect();
+        for i in group.clone().rev() {
+            let changes = subtree.pop().unwrap();
             let v = &self.views[i - 1];
             let name = v.site.node.to_string();
             let mut input = Vec::<Edit>::new();
@@ -159,6 +167,9 @@ impl Macros {
                 }
             }
             if input.is_empty() {
+                if i == group.start {
+                    return Ok(input);
+                }
                 continue;
             }
             if v.expansion.reads_tokens {
@@ -213,8 +224,11 @@ impl Macros {
                 )
                 .into());
             }
-            edits[v.parent].extend(input);
+            if i == group.start {
+                return Ok(input);
+            }
+            subtree[v.parent - group.start].extend(input);
         }
-        Ok(edits.pop().unwrap_or_default())
+        unreachable!("a macro expansion has a root view")
     }
 }

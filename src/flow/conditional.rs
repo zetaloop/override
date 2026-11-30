@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 type Terms = BTreeMap<String, bool>;
 
-// A caller cfg can distinguish cases only when their caller-visible facts disagree.
 fn guard(cases: &[&Analysis], present: impl Fn(&Analysis) -> bool) -> Option<String> {
     let (yes, no): (Vec<&Analysis>, _) = cases.iter().copied().partition(|a| present(a));
     if no.is_empty() {
@@ -64,26 +63,27 @@ fn attribute(condition: String) -> String {
     }
 }
 
-fn choose(cases: &[&Analysis], value: impl Fn(&Analysis) -> String) -> Result<String> {
+pub(super) fn choose(rows: &[(&Analysis, String)]) -> Option<String> {
     let mut choices = Vec::new();
-    for a in cases {
-        let s = value(a);
+    for (_, s) in rows {
         if !choices.contains(&s) {
-            choices.push(s)
+            choices.push(s);
         }
     }
-    let last = choices.pop().expect("at least one extraction case");
+    let last = choices.pop()?;
     if choices.is_empty() {
-        return Ok(last);
+        return Some(last.clone());
     }
+    let cases = rows.iter().map(|(a, _)| *a).collect::<Vec<_>>();
     let mut arms = Vec::new();
     for s in choices {
-        let g = guard(cases, |a| value(a) == s)
-            .ok_or("these alternatives cannot be distinguished by a cfg in the calling crate")?;
+        let g = guard(&cases, |a| {
+            rows.iter().any(|(r, t)| std::ptr::eq(a, *r) && t == s)
+        })?;
         arms.push(format!("{g} => {{ {s} }}"));
     }
     arms.push(format!("_ => {{ {last} }}"));
-    Ok(format!("::core::cfg_select!({})", arms.join(", ")))
+    Some(format!("::core::cfg_select!({})", arms.join(", ")))
 }
 
 impl Contract {
@@ -153,37 +153,48 @@ impl Contract {
                     .unwrap_or_default(),
                 );
             }
-            common.ty = choose(cases, |a| {
-                let types = common
-                    .exits
-                    .iter()
-                    .filter(|e| {
-                        e.guard.is_empty()
-                            || a.exits.iter().any(|j| j.matches(&e.action, &e.target))
-                    })
-                    .filter_map(|e| e.ty.as_deref())
-                    .collect::<Vec<_>>();
-                if types.is_empty() {
-                    common.name.clone()
-                } else {
-                    format!("{}<{}>", common.name, types.join(", "))
-                }
-            })?;
+            let types = cases
+                .iter()
+                .map(|&a| {
+                    let types = common
+                        .exits
+                        .iter()
+                        .filter(|e| {
+                            e.guard.is_empty()
+                                || a.exits.iter().any(|j| j.matches(&e.action, &e.target))
+                        })
+                        .filter_map(|e| e.ty.as_deref())
+                        .collect::<Vec<_>>();
+                    (
+                        a,
+                        if types.is_empty() {
+                            common.name.clone()
+                        } else {
+                            format!("{}<{}>", common.name, types.join(", "))
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            common.ty =
+                choose(&types).ok_or("exit value types cannot be distinguished by a caller cfg")?;
         }
         Ok(common)
     }
 
-    fn writes(&self, cases: &[&Analysis]) -> Result<Vec<(TextRange, String)>> {
-        let mut common = Vec::<Edit>::new();
-        let mut encoded = Vec::new();
-        for a in cases {
-            let views = a.encode(self)?;
-            let writes = a
-                .macros
-                .project(views.clone(), &[])
-                .map_err(|e| a.error(e))?;
-            for e in &writes {
-                if let Some(old) = common.iter().find(|v| v.token == e.token) {
+    fn writes(
+        &self,
+        source: &crate::Source,
+        signature: &ast::Fn,
+        cases: &[&Analysis],
+    ) -> Result<Vec<(TextRange, String)>> {
+        let mut direct = Vec::<Edit>::new();
+        let encoded = cases
+            .iter()
+            .map(|a| a.encode(self))
+            .collect::<Result<Vec<_>>>()?;
+        for views in &encoded {
+            for e in &views[0] {
+                if let Some(old) = direct.iter().find(|v| v.token == e.token) {
                     if old != e {
                         return Err(format!(
                             "conditional exits need different edits at {:?}",
@@ -192,40 +203,40 @@ impl Contract {
                         .into());
                     }
                 } else {
-                    common.push(e.clone())
-                }
-            }
-            encoded.push((views, writes));
-        }
-        for (a, (views, writes)) in cases.iter().zip(encoded) {
-            if writes.len() != common.len() {
-                let projected = a.macros.project(views, &common).map_err(|e| a.error(e))?;
-                for e in &common {
-                    if !projected.contains(e)
-                        && e.token.parent().is_none_or(|n| {
-                            a.world
-                                .as_ref()
-                                .is_none_or(|w| n.ancestors().all(|n| w.active("", &n)))
-                        })
-                    {
-                        return Err(format!(
-                            "conditional edits disagree at {:?}",
-                            e.token.text_range()
-                        )
-                        .into());
-                    }
+                    direct.push(e.clone());
                 }
             }
         }
-        Ok(common
-            .into_iter()
-            .map(|e| (e.token.text_range(), e.text()))
-            .collect())
+        for (&a, views) in cases.iter().zip(&encoded) {
+            for e in &direct {
+                if !views[0].contains(e)
+                    && e.token.parent().is_some_and(|n| {
+                        a.world
+                            .as_ref()
+                            .is_none_or(|w| n.ancestors().all(|n| w.active("", &n)))
+                    })
+                {
+                    return Err(a.error(
+                        format!("conditional exits disagree at {:?}", e.token.text_range()).into(),
+                    ));
+                }
+            }
+        }
+        #[cfg(feature = "expand")]
+        let mut writes =
+            super::invocation::calls(source, signature, self, cases, &encoded, &mut direct)?;
+        #[cfg(not(feature = "expand"))]
+        let mut writes = {
+            let _ = (source, signature);
+            Vec::new()
+        };
+        writes.extend(direct.into_iter().map(|e| (e.token.text_range(), e.text())));
+        Ok(writes)
     }
 }
 
 impl Analysis {
-    fn error(&self, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    pub(super) fn error(&self, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
         match &self.world {
             Some(case) => case.configuration.error(e),
             None => e,
@@ -253,12 +264,12 @@ impl Selected<'_> {
         if cases.is_empty() {
             let a = Analysis::new(self.source, &self.location, &region, &signature, &self.flow)?;
             let common = Contract::from_cases(&signature, &[&a])?;
-            let writes = common.writes(&[&a])?;
+            let writes = common.writes(self.source, &signature, &[&a])?;
             return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
         }
         let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
         let common = Contract::from_cases(&signature, &analyses)?;
-        let writes = common.writes(&analyses)?;
+        let writes = common.writes(self.source, &signature, &analyses)?;
         let mut output = None;
         for (facts, a) in cases {
             for (_, s) in Case::each(&[facts], |case| {

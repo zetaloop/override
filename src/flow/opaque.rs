@@ -1,6 +1,6 @@
 use ra_ap_syntax::{AstNode, SyntaxNode, ast};
 
-use crate::{Result, Source, flow::Edit, source::Location};
+use crate::{Result, Source, source::Location};
 
 #[derive(Default)]
 pub(crate) struct Macros {}
@@ -94,7 +94,6 @@ impl Macros {
         .into())
     }
 
-    pub fn project(&self, edits: Vec<Vec<Edit>>, _: &[Edit]) -> Result<Vec<Edit>> {
-        Ok(edits.into_iter().next().unwrap_or_default())
-    }
+    pub fn record(&mut self, _: usize, _: Location) {}
+    pub fn crossing(&mut self, _: usize, _: &SyntaxNode) {}
 }

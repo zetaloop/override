@@ -348,7 +348,7 @@ A single kind of exit uses `core::ops::ControlFlow` with its value directly. Sev
 
 `propagate()` keeps `?` working: the helper returns the enclosing `Result`, `Option` or `ControlFlow` type, and the call site applies `?`. Aliases and supplied declarations help determine that type.
 
-Enable the `expand` Cargo feature when extraction depends on the bindings or control flow introduced by a macro. For example, `read()?` inside `writeln!(out, "{}", read()?)` can leave the selection, while `stringify!(return 7)` produces text. If carrying an exit would require changing the macro definition, its matched rule or the text it observes, `extract` reports the call.
+Enable the `expand` Cargo feature when extraction depends on the bindings or control flow introduced by a macro. For example, `read()?` inside `writeln!(out, "{}", read()?)` can leave the selection, while `stringify!(return 7)` produces text. A return can be forwarded at the macro call itself when its input must stay intact. If that would change a binding, borrow or drop scope, the error identifies the call.
 
 Standard library macro definitions are included. For a dependency, [prepared sources](patches.md#editing-across-files) provide the Cargo context. With an independent `Source`, use `source.add_dependency("telemetry", library)?` to make `library` available under its dependency name. Each library can supply its own dependencies; `$crate` refers to the library defining the macro.
 

@@ -52,6 +52,7 @@ impl SpanMapper for Origin<'_> {
 enum Rule {
     Declarative(DeclarativeMacro),
     Builtin(String),
+    Select(Option<std::rc::Rc<crate::condition::Case>>, String),
 }
 
 struct Expansion {
@@ -72,8 +73,16 @@ struct View {
     expansion: Expansion,
 }
 
+pub(crate) struct Invocation {
+    pub site: Location,
+    pub views: std::ops::Range<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct Macros {
+    pub captures: Vec<(TextRange, String)>,
+    pub calls: Vec<Invocation>,
+    pub crossings: Vec<(usize, SyntaxNode)>,
     graph: Option<scope::CallGraph>,
     db: salsa::DatabaseImpl,
     definitions: Vec<Location>,
@@ -121,6 +130,10 @@ fn transcribe(
             reads_tokens = observes;
             (output, None)
         }
+        Rule::Select(case, owner) => (
+            builtin::select(db, args, site, case.as_deref(), owner)?,
+            None,
+        ),
     };
     let (parsed, map) =
         syntax_bridge::token_tree_to_syntax_node(&output, entry(call), &mut |ctx| ctx.edition(db));
@@ -137,6 +150,25 @@ fn transcribe(
 }
 
 impl Macros {
+    pub fn record(&mut self, start: usize, site: Location) {
+        self.calls.push(Invocation {
+            site,
+            views: start..self.views.len() + 1,
+        });
+    }
+    pub fn crossing(&mut self, view: usize, node: &SyntaxNode) {
+        self.crossings.push((view, node.clone()));
+    }
+    pub fn trees(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, usize, &Location, &SyntaxNode)> {
+        range.map(|i| {
+            let v = &self.views[i - 1];
+            (i, v.parent, &v.site, &v.expansion.root)
+        })
+    }
+
     fn load(&mut self, source: &Source) -> Result<()> {
         let roots = source.roots().collect::<Vec<_>>();
         self.recursion_limit = roots
@@ -414,6 +446,13 @@ impl Macros {
                     .unwrap_or_else(|| mac.name().unwrap().text().to_owned())
             });
         let rule = match builtin.as_deref() {
+            Some("cfg_select") => Rule::Select(
+                source.world.clone(),
+                self.origin(parent, path.syntax().text_range())
+                    .unwrap_or(at)
+                    .krate
+                    .clone(),
+            ),
             Some("std_panic" | "core_panic" | "unreachable") => {
                 let era = if site.ctx.edition(&self.db) >= Edition::Edition2021 {
                     "2021"
@@ -435,10 +474,10 @@ impl Macros {
         let expansion = transcribe(&self.db, &rule, &args, call.syntax(), generated)
             .map_err(|e| format!("`{path}!` at {:?}: {e}", at.range()))?;
         let root = expansion.root.clone();
-        if let Some(imports) = imports.filter(|i| i.has_locals)
-            && matches!(rule, Rule::Builtin(_))
+        if matches!(rule, Rule::Builtin(_))
             && let Some(format) = root.descendants().find_map(ast::FormatArgsExpr::cast)
         {
+            let mut imports = imports.filter(|i| i.has_locals);
             let input_range = format.template().and_then(|t| {
                 let span = expansion.map.span_at(t.syntax().text_range().start());
                 (span.anchor.file_id.file_id().index() == INPUT)
@@ -446,6 +485,12 @@ impl Macros {
                     .flatten()
             });
             builtin::captures(&format, |name| {
+                if let Some(range) = input_range {
+                    self.captures.push((range, name.into()));
+                }
+                let Some(imports) = imports.as_deref_mut() else {
+                    return Ok(());
+                };
                 if let Some(r) = input_range
                     && imports.query(&self.definitions, r, name, Namespace::Value)?
                 {

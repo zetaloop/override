@@ -1527,6 +1527,202 @@ fn nominal_types(source: &Source, usage: &Location, text: &str) -> Vec<Location>
     result
 }
 
+#[cfg(feature = "expand")]
+fn primitive_path(defs: &[Location], site: &Location, path: &ast::Path) -> bool {
+    use hir_def::builtin_type::BuiltinType;
+    if path.segment().and_then(|s| s.generic_arg_list()).is_some() {
+        return false;
+    }
+    let name = path_name(path);
+    let bindings = symbol::lookup(
+        defs,
+        site,
+        &name,
+        Some(Namespace::Type),
+        &mut HashSet::new(),
+    );
+    let raw = match bindings.as_slice() {
+        [] => name.as_str(),
+        [b] if b.unresolved.is_some() => b.unresolved.as_deref().unwrap_or(&name),
+        _ => return false,
+    };
+    let trimmed = raw.trim_start_matches("::");
+    let bare = trimmed
+        .strip_prefix("core::primitive::")
+        .or_else(|| trimmed.strip_prefix("std::primitive::"))
+        .unwrap_or(trimmed);
+    BuiltinType::by_name(&hir_expand::name::Name::new_root(bare))
+        .is_some_and(|ty| ty != BuiltinType::Str)
+}
+
+#[cfg(feature = "expand")]
+fn has_derive_copy(site: &Location, decl: &Location) -> bool {
+    let default_case;
+    let case = match &site.world {
+        Some(w) => w.as_ref(),
+        None => {
+            default_case = crate::condition::Case::default();
+            &default_case
+        }
+    };
+    let derive_tokens_have_copy = |tt: &ast::TokenTree| {
+        tt.syntax()
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .any(|tok| tok.text() == "Copy")
+    };
+    decl.node
+        .children()
+        .filter_map(ast::Attr::cast)
+        .any(|attr| {
+            if let Some((attr_name, tt)) = attr.as_simple_call()
+                && attr_name == "derive"
+                && derive_tokens_have_copy(&tt)
+            {
+                return true;
+            }
+            if let Some(ast::Meta::CfgAttrMeta(cfg_attr)) = attr.meta()
+                && let Some(pred) = cfg_attr.cfg_predicate()
+                && case.enabled(
+                    &decl.krate,
+                    &crate::condition::Predicate::syntax(pred, &mut |s| s),
+                )
+            {
+                return cfg_attr.metas().any(|m| {
+                    m.syntax()
+                        .first_token()
+                        .is_some_and(|t| t.text() == "derive")
+                        && m.syntax()
+                            .children()
+                            .find_map(ast::TokenTree::cast)
+                            .is_some_and(|tt| derive_tokens_have_copy(&tt))
+                });
+            }
+            false
+        })
+}
+
+#[cfg(feature = "expand")]
+type CopyMemo =
+    std::collections::HashMap<(SyntaxNode, usize), (std::rc::Rc<[(String, GenericBinding)]>, bool)>;
+
+#[cfg(feature = "expand")]
+pub(crate) fn copy_type(defs: &[Location], input: &ScopedType) -> bool {
+    copy_type_memo(defs, input, &mut std::collections::HashMap::new())
+}
+
+#[cfg(feature = "expand")]
+fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) -> bool {
+    let cur = ScopedType::resolve(defs, input);
+    let key = (
+        cur.ty.syntax().clone(),
+        std::rc::Rc::as_ptr(&cur.env).cast::<()>() as usize,
+    );
+    if let Some((_, cached)) = memo.get(&key) {
+        return *cached;
+    }
+    let result = match &cur.ty {
+        ast::Type::RefType(r) => r.mut_token().is_none(),
+        ast::Type::PtrType(_) | ast::Type::FnPtrType(_) | ast::Type::NeverType(_) => true,
+        ast::Type::ParenType(p) => p
+            .ty()
+            .is_some_and(|t| copy_type_memo(defs, &cur.child(t), memo)),
+        ast::Type::TupleType(p) => p
+            .fields()
+            .all(|t| copy_type_memo(defs, &cur.child(t), memo)),
+        ast::Type::ArrayType(p) => p
+            .ty()
+            .is_some_and(|t| copy_type_memo(defs, &cur.child(t), memo)),
+        ast::Type::PathType(path_ty) => {
+            let Some(path) = path_ty.path() else {
+                return false;
+            };
+            if primitive_path(defs, &cur.site, &path) {
+                true
+            } else {
+                let name = path_name(&path);
+                let bindings = symbol::lookup(
+                    defs,
+                    &cur.site,
+                    &name,
+                    Some(Namespace::Type),
+                    &mut HashSet::new(),
+                );
+                match bindings.as_slice() {
+                    [b] if b.unresolved.is_none() => {
+                        let d = &b.declaration;
+                        matches!(
+                            d.node.kind(),
+                            SyntaxKind::STRUCT | SyntaxKind::ENUM | SyntaxKind::UNION
+                        ) && bind_generics(&cur, d, path_ty).is_some_and(|subs| {
+                            has_derive_copy(&cur.site, d)
+                                && subs.iter().all(|(_, b)| match b {
+                                    GenericBinding::Type(arg_scoped) => {
+                                        copy_type_memo(defs, arg_scoped, memo)
+                                    }
+                                    GenericBinding::Text(_) => true,
+                                })
+                        })
+                    }
+                    _ => {
+                        let raw = bindings
+                            .first()
+                            .and_then(|b| b.unresolved.as_deref())
+                            .unwrap_or(&name)
+                            .trim_start_matches("::");
+                        matches!(
+                            raw,
+                            "PhantomData"
+                                | "core::marker::PhantomData"
+                                | "std::marker::PhantomData"
+                        )
+                    }
+                }
+            }
+        }
+        _ => false,
+    };
+    memo.insert(key, (std::rc::Rc::clone(&cur.env), result));
+    result
+}
+
+#[cfg(feature = "expand")]
+pub(crate) fn lifetime_free_type(defs: &[Location], input: &ScopedType) -> bool {
+    let cur = ScopedType::resolve(defs, input);
+    match &cur.ty {
+        ast::Type::RefType(_) => false,
+        ast::Type::NeverType(_) => true,
+        ast::Type::PtrType(_) | ast::Type::FnPtrType(_) => {
+            cur.ty
+                .syntax()
+                .descendants_with_tokens()
+                .all(|e| e.kind() != SyntaxKind::LIFETIME)
+                && cur.env.iter().all(|(name, bound)| {
+                    !cur.ty
+                        .syntax()
+                        .descendants_with_tokens()
+                        .filter_map(|e| e.into_token())
+                        .any(|tok| tok.text() == name)
+                        || match bound {
+                            GenericBinding::Type(st) => lifetime_free_type(defs, st),
+                            GenericBinding::Text(s) => !s.starts_with('\'') || s == "'static",
+                        }
+                })
+        }
+        ast::Type::ParenType(p) => p
+            .ty()
+            .is_some_and(|t| lifetime_free_type(defs, &cur.child(t))),
+        ast::Type::TupleType(p) => p.fields().all(|t| lifetime_free_type(defs, &cur.child(t))),
+        ast::Type::ArrayType(p) => p
+            .ty()
+            .is_some_and(|t| lifetime_free_type(defs, &cur.child(t))),
+        ast::Type::PathType(path_ty) => path_ty
+            .path()
+            .is_some_and(|path| primitive_path(defs, &cur.site, &path)),
+        _ => false,
+    }
+}
+
 fn references_type(source: &Source, usage: &Location, name: &str, target: &Location) -> bool {
     let references = nominal_types(source, usage, name);
     if let Some(record) =

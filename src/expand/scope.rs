@@ -239,6 +239,56 @@ impl Scope {
         })
     }
 
+    pub fn binding_user(&self, call: TextRange, name: &str) -> Option<TextRange> {
+        let db = &self.db;
+        let (body, map) = Body::with_source_map(db, self.owner);
+        let scopes = ExprScopes::of(db, self.owner);
+        let name = Name::new_root(crate::resolve::ident(name));
+        self.expressions.iter().find_map(|&(range, id)| {
+            if call.contains_range(range) {
+                return None;
+            }
+            let Expr::Path(p) = &body[id] else {
+                return None;
+            };
+            if p.mod_path()?.segments() != std::slice::from_ref(&name) {
+                return None;
+            }
+            let resolver = resolver_for_scope(db, self.owner, scopes.scope_for(id));
+            let ResolveValueResult::ValueNs(ValueNs::LocalBinding(b)) =
+                resolver.resolve_path_in_value_ns(db, p, body.expr_path_hygiene(id))?
+            else {
+                return None;
+            };
+            map.patterns_for_binding(b)
+                .iter()
+                .filter_map(|&id| map.pat_syntax(id).ok())
+                .any(|p| {
+                    let n = p.value.to_node(&p.file_id.parse_or_expand(db));
+                    let r = InFile::new(p.file_id, n.syntax())
+                        .original_file_range_with_macro_call_input(db);
+                    r.file_id == self.file.original_file_respecting_includes(db)
+                        && call.contains_range(r.range)
+                })
+                .then_some(range)
+        })
+    }
+
+    #[cfg(feature = "build")]
+    pub fn has_value(&self, range: TextRange, name: &str) -> bool {
+        let ident = Name::new_root(crate::resolve::ident(name));
+        let Some((scope, hygiene)) = self.context(range, &ident) else {
+            return false;
+        };
+        let path = Path::from_known_path_with_no_generic(ModPath::from_segments(
+            PathKind::Plain,
+            std::iter::once(ident),
+        ));
+        resolver_for_scope(&self.db, self.owner, scope)
+            .resolve_path_in_value_ns_fully(&self.db, &path, hygiene)
+            .is_some()
+    }
+
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
         self.observe(range, name, true);
         let db = &self.db;

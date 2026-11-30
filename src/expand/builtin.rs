@@ -5,7 +5,65 @@ use ra_ap_syntax::{ast, ast::HasName};
 use span::Span;
 use tt::{DelimiterKind, TopSubtree, TopSubtreeBuilder};
 
-use crate::Result;
+use crate::{
+    Result,
+    condition::{Case, Predicate},
+};
+
+pub(super) fn select(
+    db: &salsa::DatabaseImpl,
+    args: &TopSubtree,
+    span: Span,
+    case: Option<&Case>,
+    owner: &str,
+) -> Result<TopSubtree> {
+    let mut iter = args.iter();
+    while let Some(next) = iter.peek() {
+        let active = if matches!(next,tt::TtElement::Leaf(tt::Leaf::Ident(i)) if i.sym.as_str()=="_")
+        {
+            iter.next();
+            true
+        } else {
+            let cfg = cfg::CfgExpr::parse_from_iter(&mut iter);
+            if cfg == cfg::CfgExpr::Invalid {
+                return Err("invalid cfg_select! predicate".into());
+            }
+            let p = Predicate::parse(&cfg.to_string(), span.anchor.file_id.edition())?;
+            case.ok_or("cfg_select! needs a configuration context")?
+                .enabled(owner, &p)
+        };
+        let arrow = iter
+            .expect_glued_punct()
+            .map_err(|_| "cfg_select! arm needs =>")?;
+        if !matches!(arrow.as_slice(),[a,b] if a.char=='=' && b.char=='>') {
+            return Err("cfg_select! arm needs =>".into());
+        }
+        let body = if let Some(tt::TtElement::Subtree(s, body)) = iter.peek()
+            && s.delimiter.kind == DelimiterKind::Brace
+        {
+            iter.next();
+            body.remaining()
+        } else {
+            mbe::expect_fragment(
+                db,
+                &mut iter,
+                parser::PrefixEntryPoint::Expr,
+                args.top_subtree().delimiter.delim_span(),
+            )
+            .result()
+            .map_err(|e| e.to_string())?
+        };
+        if active {
+            let mut out = TopSubtreeBuilder::new(tt::Delimiter::invisible_spanned(span));
+            out.extend_with_tt(body);
+            return Ok(out.build());
+        }
+        if matches!(iter.peek(),Some(tt::TtElement::Leaf(tt::Leaf::Punct(p))) if p.char==',') {
+            iter.next();
+        }
+    }
+    Err("no active arm in cfg_select!".into())
+}
 
 pub(super) fn captures(
     format: &ast::FormatArgsExpr,
@@ -113,7 +171,6 @@ pub(super) fn flow(
             }
         }
         "include" => return Err("control flow depends on the included Rust source".into()),
-        "cfg_select" => return Err("control flow depends on the active cfg branch".into()),
         _ => {
             return Err(
                 format!("control flow of compiler builtin `{name}!` is unavailable").into(),
