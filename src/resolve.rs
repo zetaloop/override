@@ -1556,6 +1556,244 @@ fn primitive_path(defs: &[Location], site: &Location, path: &ast::Path) -> bool 
 }
 
 #[cfg(feature = "expand")]
+fn direct_marker(defs: &[Location], site: &Location, path: &ast::Path) -> Option<&'static str> {
+    if path.segment().and_then(|s| s.generic_arg_list()).is_some() {
+        return None;
+    }
+    let name = path_name(path);
+    let bindings = symbol::lookup(
+        defs,
+        site,
+        &name,
+        Some(Namespace::Type),
+        &mut HashSet::new(),
+    );
+    let raw = match bindings.as_slice() {
+        [] => name.as_str(),
+        [b] if b.unresolved.is_some() => b.unresolved.as_deref().unwrap_or(&name),
+        _ => return None,
+    };
+    match raw.trim_start_matches("::") {
+        "Copy" | "core::marker::Copy" | "std::marker::Copy" => Some("Copy"),
+        "Clone" | "core::clone::Clone" | "std::clone::Clone" => Some("Clone"),
+        "Sized" | "core::marker::Sized" | "std::marker::Sized" => Some("Sized"),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "expand")]
+fn implies_copy_bound(
+    defs: &[Location],
+    site: &Location,
+    path: &ast::Path,
+    seen: &mut Vec<Location>,
+) -> bool {
+    use ra_ap_syntax::ast::HasTypeBounds;
+    if direct_marker(defs, site, path) == Some("Copy") {
+        return true;
+    }
+    let bindings = symbol::lookup(
+        defs,
+        site,
+        &path_name(path),
+        Some(Namespace::Type),
+        &mut HashSet::new(),
+    );
+    let [b] = bindings.as_slice() else {
+        return false;
+    };
+    if b.unresolved.is_some() || seen.iter().any(|d| d.same(&b.declaration)) {
+        return false;
+    }
+    let Some(tr) = ast::Trait::cast(b.declaration.node.clone()) else {
+        return false;
+    };
+    seen.push(b.declaration.clone());
+    tr.type_bound_list().is_some_and(|list| {
+        list.bounds().any(|bound| {
+            bound.question_mark_token().is_none()
+                && bound
+                    .ty()
+                    .and_then(|ty| match ty {
+                        ast::Type::PathType(pt) => pt.path(),
+                        _ => None,
+                    })
+                    .is_some_and(|p| implies_copy_bound(defs, &b.declaration, &p, seen))
+        })
+    })
+}
+
+#[cfg(feature = "expand")]
+fn type_param_is_copy(defs: &[Location], site: &Location, param_decl: &Location) -> bool {
+    use ra_ap_syntax::ast::HasTypeBounds;
+    let check_bounds = |at: &Location, list: Option<ast::TypeBoundList>| {
+        list.is_some_and(|l| {
+            l.bounds().any(|bound| {
+                bound.question_mark_token().is_none()
+                    && bound
+                        .ty()
+                        .and_then(|ty| match ty {
+                            ast::Type::PathType(pt) => pt.path(),
+                            _ => None,
+                        })
+                        .is_some_and(|p| implies_copy_bound(defs, at, &p, &mut Vec::new()))
+            })
+        })
+    };
+    if ast::TypeParam::cast(param_decl.node.clone())
+        .is_some_and(|tp| check_bounds(param_decl, tp.type_bound_list()))
+    {
+        return true;
+    }
+    for base in [site, param_decl] {
+        for anc in base.ancestors() {
+            let anc_loc = base.at(anc.clone());
+            for wc in anc.children().filter_map(ast::WhereClause::cast) {
+                for pred in wc.predicates() {
+                    let Some(ast::Type::PathType(pt)) = pred.ty() else {
+                        continue;
+                    };
+                    let Some(path) = pt.path() else {
+                        continue;
+                    };
+                    if path.segment().and_then(|s| s.generic_arg_list()).is_some() {
+                        continue;
+                    }
+                    let hits = symbol::lookup(
+                        defs,
+                        &anc_loc,
+                        &path_name(&path),
+                        Some(Namespace::Type),
+                        &mut HashSet::new(),
+                    );
+                    if let [b] = hits.as_slice()
+                        && b.unresolved.is_none()
+                        && b.declaration.same(param_decl)
+                        && check_bounds(&anc_loc, pred.type_bound_list())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "expand")]
+fn same_resolved_type(defs: &[Location], left: &ScopedType, right: &ScopedType) -> bool {
+    let l = ScopedType::resolve(defs, left);
+    let r = ScopedType::resolve(defs, right);
+    match (&l.ty, &r.ty) {
+        (ast::Type::ParenType(a), _) => a
+            .ty()
+            .is_some_and(|ia| same_resolved_type(defs, &l.child(ia), &r)),
+        (_, ast::Type::ParenType(b)) => b
+            .ty()
+            .is_some_and(|ib| same_resolved_type(defs, &l, &r.child(ib))),
+        (ast::Type::RefType(a), ast::Type::RefType(b)) => {
+            a.mut_token().is_some() == b.mut_token().is_some()
+                && a.ty()
+                    .zip(b.ty())
+                    .is_some_and(|(ia, ib)| same_resolved_type(defs, &l.child(ia), &r.child(ib)))
+        }
+        (ast::Type::PtrType(a), ast::Type::PtrType(b)) => {
+            a.mut_token().is_some() == b.mut_token().is_some()
+                && a.ty()
+                    .zip(b.ty())
+                    .is_some_and(|(ia, ib)| same_resolved_type(defs, &l.child(ia), &r.child(ib)))
+        }
+        (ast::Type::TupleType(a), ast::Type::TupleType(b)) => {
+            a.fields().count() == b.fields().count()
+                && a.fields()
+                    .zip(b.fields())
+                    .all(|(fa, fb)| same_resolved_type(defs, &l.child(fa), &r.child(fb)))
+        }
+        (ast::Type::PathType(pa), ast::Type::PathType(pb)) => {
+            let (Some(path_a), Some(path_b)) = (pa.path(), pb.path()) else {
+                return false;
+            };
+            let ba = symbol::lookup(
+                defs,
+                &l.site,
+                &path_name(&path_a),
+                Some(Namespace::Type),
+                &mut HashSet::new(),
+            );
+            let bb = symbol::lookup(
+                defs,
+                &r.site,
+                &path_name(&path_b),
+                Some(Namespace::Type),
+                &mut HashSet::new(),
+            );
+            match (ba.as_slice(), bb.as_slice()) {
+                ([da], [db]) if da.unresolved.is_none() && db.unresolved.is_none() => {
+                    da.declaration.same(&db.declaration)
+                        && bind_generics(&l, &da.declaration, pa)
+                            .zip(bind_generics(&r, &db.declaration, pb))
+                            .is_some_and(|(sa, sb)| {
+                                sa.len() == sb.len()
+                                    && sa.iter().zip(sb.iter()).all(|((_, va), (_, vb))| {
+                                        match (va, vb) {
+                                            (
+                                                GenericBinding::Type(ta),
+                                                GenericBinding::Type(tb),
+                                            ) => same_resolved_type(defs, ta, tb),
+                                            (
+                                                GenericBinding::Text(xa),
+                                                GenericBinding::Text(xb),
+                                            ) => {
+                                                xa.starts_with('\'') && xb.starts_with('\'')
+                                                    || xa == xb
+                                            }
+                                            _ => false,
+                                        }
+                                    })
+                            })
+                }
+                _ => {
+                    path_a
+                        .segment()
+                        .and_then(|s| s.generic_arg_list())
+                        .is_none()
+                        && path_b
+                            .segment()
+                            .and_then(|s| s.generic_arg_list())
+                            .is_none()
+                        && primitive_path(defs, &l.site, &path_a)
+                        && primitive_path(defs, &r.site, &path_b)
+                        && path_a
+                            .segment()
+                            .and_then(|s| s.name_ref())
+                            .map(|n| n.text().to_owned())
+                            == path_b
+                                .segment()
+                                .and_then(|s| s.name_ref())
+                                .map(|n| n.text().to_owned())
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "expand")]
+fn active_at(site: &Location, loc: &Location) -> bool {
+    let default_case;
+    let case = match &site.world {
+        Some(w) => w.as_ref(),
+        None => {
+            default_case = crate::condition::Case::default();
+            &default_case
+        }
+    };
+    loc.ancestors()
+        .iter()
+        .all(|anc| case.active(&loc.krate, anc))
+}
+
+#[cfg(feature = "expand")]
 fn has_derive_copy(site: &Location, decl: &Location) -> bool {
     let default_case;
     let case = match &site.world {
@@ -1607,6 +1845,223 @@ type CopyMemo =
     std::collections::HashMap<(SyntaxNode, usize), (std::rc::Rc<[(String, GenericBinding)]>, bool)>;
 
 #[cfg(feature = "expand")]
+fn explicit_copy_impl(
+    defs: &[Location],
+    use_site: &Location,
+    target_decl: &Location,
+    subs: &[(String, GenericBinding)],
+    memo: &mut CopyMemo,
+) -> bool {
+    use ra_ap_syntax::ast::HasTypeBounds;
+    'imp: for imp_loc in defs.iter().filter(|d| d.node.kind() == SyntaxKind::IMPL) {
+        let Some(imp) = ast::Impl::cast(imp_loc.node.clone()) else {
+            continue;
+        };
+        if imp.excl_token().is_some() {
+            continue;
+        }
+        let Some(ast::Type::PathType(trait_pt)) = imp.trait_() else {
+            continue;
+        };
+        let Some(trait_path) = trait_pt.path() else {
+            continue;
+        };
+        if direct_marker(defs, imp_loc, &trait_path) != Some("Copy") {
+            continue;
+        }
+        let Some(ast::Type::PathType(self_pt)) = imp.self_ty() else {
+            continue;
+        };
+        let Some(self_path) = self_pt.path() else {
+            continue;
+        };
+        let self_hits = symbol::lookup(
+            defs,
+            imp_loc,
+            &path_name(&self_path),
+            Some(Namespace::Type),
+            &mut HashSet::new(),
+        );
+        let [sb] = self_hits.as_slice() else {
+            continue;
+        };
+        if sb.unresolved.is_some()
+            || !sb.declaration.same(target_decl)
+            || !active_at(use_site, imp_loc)
+        {
+            continue;
+        }
+        let mut imp_params = Vec::<(String, bool)>::new();
+        let mut imp_consts = HashSet::<String>::new();
+        let mut imp_lifetimes = HashSet::<String>::new();
+        if let Some(generics) = imp
+            .syntax()
+            .children()
+            .find_map(ast::GenericParamList::cast)
+        {
+            for param in generics.generic_params() {
+                match param {
+                    ast::GenericParam::LifetimeParam(lp) => {
+                        if lp.type_bound_list().is_some() {
+                            continue 'imp;
+                        }
+                        if let Some(lt) = lp.lifetime() {
+                            imp_lifetimes.insert(lt.to_string());
+                        }
+                    }
+                    ast::GenericParam::ConstParam(cp) => {
+                        let Some(name) = cp.name() else {
+                            continue 'imp;
+                        };
+                        imp_consts.insert(name.text().to_owned());
+                    }
+                    ast::GenericParam::TypeParam(tp) => {
+                        let Some(name) = tp.name() else {
+                            continue 'imp;
+                        };
+                        let mut needs_copy = false;
+                        if let Some(bounds) = tp.type_bound_list() {
+                            for b in bounds.bounds() {
+                                let Some(ast::Type::PathType(bpt)) = b.ty() else {
+                                    continue 'imp;
+                                };
+                                let Some(bpath) = bpt.path() else {
+                                    continue 'imp;
+                                };
+                                let marker = direct_marker(defs, imp_loc, &bpath);
+                                if b.question_mark_token().is_some() {
+                                    if marker != Some("Sized") {
+                                        continue 'imp;
+                                    }
+                                } else {
+                                    match marker {
+                                        Some("Copy" | "Clone") => needs_copy = true,
+                                        Some("Sized") => {}
+                                        _ => continue 'imp,
+                                    }
+                                }
+                            }
+                        }
+                        imp_params.push((name.text().to_owned(), needs_copy));
+                    }
+                }
+            }
+        }
+        if let Some(wc) = imp.syntax().children().find_map(ast::WhereClause::cast) {
+            for pred in wc.predicates() {
+                let Some(ast::Type::PathType(ppt)) = pred.ty() else {
+                    continue 'imp;
+                };
+                let Some(ppath) = ppt.path() else {
+                    continue 'imp;
+                };
+                if ppath.segment().and_then(|s| s.generic_arg_list()).is_some() {
+                    continue 'imp;
+                }
+                let pname = path_name(&ppath);
+                let Some(entry) = imp_params.iter_mut().find(|(n, _)| n == &pname) else {
+                    continue 'imp;
+                };
+                if let Some(bounds) = pred.type_bound_list() {
+                    for b in bounds.bounds() {
+                        let Some(ast::Type::PathType(bpt)) = b.ty() else {
+                            continue 'imp;
+                        };
+                        let Some(bpath) = bpt.path() else {
+                            continue 'imp;
+                        };
+                        let marker = direct_marker(defs, imp_loc, &bpath);
+                        if b.question_mark_token().is_some() {
+                            if marker != Some("Sized") {
+                                continue 'imp;
+                            }
+                        } else {
+                            match marker {
+                                Some("Copy" | "Clone") => entry.1 = true,
+                                Some("Sized") => {}
+                                _ => continue 'imp,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(imp_subs) = bind_generics(
+            &ScopedType::new(imp_loc, ast::Type::PathType(self_pt.clone())),
+            target_decl,
+            &self_pt,
+        ) else {
+            continue;
+        };
+        if imp_subs.len() != subs.len() {
+            continue;
+        }
+        let mut matched_params = Vec::<(String, ScopedType)>::new();
+        let mut matched_consts = Vec::<(String, String)>::new();
+        for ((param_key, self_arg), (_, actual_arg)) in imp_subs.iter().zip(subs.iter()) {
+            match (self_arg, actual_arg) {
+                (GenericBinding::Type(self_ty), GenericBinding::Type(actual_ty)) => {
+                    if let ast::Type::PathType(spt) = &self_ty.ty
+                        && let Some(spath) = spt.path()
+                        && spath.segment().and_then(|s| s.generic_arg_list()).is_none()
+                        && let sname = path_name(&spath)
+                        && let Some((_, needs_copy)) = imp_params.iter().find(|(n, _)| n == &sname)
+                    {
+                        if let Some((_, prev)) = matched_params.iter().find(|(n, _)| n == &sname) {
+                            if !same_resolved_type(defs, prev, actual_ty) {
+                                continue 'imp;
+                            }
+                        } else {
+                            if *needs_copy && !copy_type_memo(defs, actual_ty, memo) {
+                                continue 'imp;
+                            }
+                            matched_params.push((sname, actual_ty.clone()));
+                        }
+                        continue;
+                    }
+                    if !same_resolved_type(defs, self_ty, actual_ty) {
+                        continue 'imp;
+                    }
+                }
+                (GenericBinding::Text(self_txt), GenericBinding::Text(actual_txt)) => {
+                    if param_key.starts_with('\'') {
+                        if self_txt == "'static" && actual_txt != "'static" {
+                            continue 'imp;
+                        }
+                        if self_txt != "'_"
+                            && self_txt != "'static"
+                            && !imp_lifetimes.contains(self_txt)
+                        {
+                            continue 'imp;
+                        }
+                    } else if imp_consts.contains(self_txt) {
+                        if let Some((_, prev)) = matched_consts.iter().find(|(n, _)| n == self_txt)
+                        {
+                            if prev != actual_txt {
+                                continue 'imp;
+                            }
+                        } else {
+                            matched_consts.push((self_txt.clone(), actual_txt.clone()));
+                        }
+                    } else if self_txt != actual_txt {
+                        continue 'imp;
+                    }
+                }
+                _ => continue 'imp,
+            }
+        }
+        if imp_params
+            .iter()
+            .any(|(n, needs)| *needs && !matched_params.iter().any(|(m, _)| m == n))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "expand")]
 pub(crate) fn copy_type(defs: &[Location], input: &ScopedType) -> bool {
     copy_type_memo(defs, input, &mut std::collections::HashMap::new())
 }
@@ -1651,18 +2106,26 @@ fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) ->
                 match bindings.as_slice() {
                     [b] if b.unresolved.is_none() => {
                         let d = &b.declaration;
-                        matches!(
+                        if d.node.kind() == SyntaxKind::TYPE_PARAM {
+                            path.segment().and_then(|s| s.generic_arg_list()).is_none()
+                                && type_param_is_copy(defs, &cur.site, d)
+                        } else if !matches!(
                             d.node.kind(),
                             SyntaxKind::STRUCT | SyntaxKind::ENUM | SyntaxKind::UNION
-                        ) && bind_generics(&cur, d, path_ty).is_some_and(|subs| {
-                            has_derive_copy(&cur.site, d)
+                        ) {
+                            false
+                        } else if let Some(subs) = bind_generics(&cur, d, path_ty) {
+                            let derived = has_derive_copy(&cur.site, d)
                                 && subs.iter().all(|(_, b)| match b {
                                     GenericBinding::Type(arg_scoped) => {
                                         copy_type_memo(defs, arg_scoped, memo)
                                     }
                                     GenericBinding::Text(_) => true,
-                                })
-                        })
+                                });
+                            derived || explicit_copy_impl(defs, &cur.site, d, &subs, memo)
+                        } else {
+                            false
+                        }
                     }
                     _ => {
                         let raw = bindings

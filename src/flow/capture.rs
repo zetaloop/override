@@ -364,6 +364,109 @@ fn node_available(at: &Location, node: &SyntaxNode) -> bool {
     }
 }
 
+fn disjoint_branches(fn_node: &SyntaxNode, site: &Location, later: &Location) -> bool {
+    let site_range = site.range();
+    let later_range = later.range();
+    for anc in site.ancestors().into_iter().take_while(|a| a != fn_node) {
+        if let Some(if_expr) = ast::IfExpr::cast(anc.clone()) {
+            let in_loop = if_expr
+                .syntax()
+                .ancestors()
+                .take_while(|a| a != fn_node)
+                .any(|a| {
+                    matches!(
+                        a.kind(),
+                        SyntaxKind::LOOP_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::FOR_EXPR
+                    )
+                });
+            if !in_loop
+                && let (Some(then_b), Some(else_b)) = (if_expr.then_branch(), if_expr.else_branch())
+                && then_b.syntax().text_range().contains_range(site_range)
+                && else_b.syntax().text_range().contains_range(later_range)
+            {
+                return true;
+            }
+        }
+        if let Some(arm) = ast::MatchArm::cast(anc)
+            && arm
+                .expr()
+                .is_some_and(|e| e.syntax().text_range().contains_range(site_range))
+            && let Some(match_expr) = arm
+                .syntax()
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(ast::MatchExpr::cast)
+        {
+            let in_loop = match_expr
+                .syntax()
+                .ancestors()
+                .take_while(|a| a != fn_node)
+                .any(|a| {
+                    matches!(
+                        a.kind(),
+                        SyntaxKind::LOOP_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::FOR_EXPR
+                    )
+                });
+            if !in_loop
+                && match_expr.syntax().text_range().contains_range(later_range)
+                && !arm.syntax().text_range().contains_range(later_range)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn places_overlap(a: &[String], b: &[String]) -> bool {
+    let n = a.len().min(b.len());
+    a[..n] == b[..n]
+}
+
+fn has_repr_packed(site: &Location, decl: &Location) -> bool {
+    let default_case;
+    let case = match &site.world {
+        Some(w) => w.as_ref(),
+        None => {
+            default_case = Case::default();
+            &default_case
+        }
+    };
+    let tokens_have_packed = |tt: &ast::TokenTree| {
+        tt.syntax()
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .any(|tok| tok.text() == "packed")
+    };
+    decl.node
+        .children()
+        .filter_map(ast::Attr::cast)
+        .any(|attr| {
+            if let Some((attr_name, tt)) = attr.as_simple_call()
+                && attr_name == "repr"
+                && tokens_have_packed(&tt)
+            {
+                return true;
+            }
+            if let Some(ast::Meta::CfgAttrMeta(cfg_attr)) = attr.meta()
+                && let Some(pred) = cfg_attr.cfg_predicate()
+                && case.enabled(
+                    &decl.krate,
+                    &crate::condition::Predicate::syntax(pred, &mut |s| s),
+                )
+            {
+                return cfg_attr.metas().any(|m| {
+                    m.syntax().first_token().is_some_and(|t| t.text() == "repr")
+                        && m.syntax()
+                            .children()
+                            .find_map(ast::TokenTree::cast)
+                            .is_some_and(|tt| tokens_have_packed(&tt))
+                });
+            }
+            false
+        })
+}
+
 fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Result<()> {
     let defs = resolve::declarations(source)
         .into_iter()
@@ -434,9 +537,13 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
                 )
                 .into());
             }
+            let ret_path = inspector.place_path(*view, node, decl);
             let mut exclusive = false;
             for (v2, at2, node2, decl2, _) in &refs {
-                if decl2.same(decl) && inspector.mutably_uses(*v2, at2, node2, decl)? {
+                if decl2.same(decl)
+                    && places_overlap(&ret_path, &inspector.place_path(*v2, node2, decl))
+                    && inspector.mutably_uses(*v2, at2, node2, decl)?
+                {
                     exclusive = true;
                     break;
                 }
@@ -451,7 +558,13 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
                         .is_some_and(|n| n.text() == name)
                         && symbol::locals(&r, name, Some(symbol::Namespace::Value))
                             .is_some_and(|(d, _)| d.same(decl));
-                    if !matched || !r.ancestors().iter().all(|anc| node_available(&r, anc)) {
+                    if !matched || disjoint_branches(f.syntax(), &c.site, &r) {
+                        continue;
+                    }
+                    let later_path = inspector.place_path(0, &r.node, decl);
+                    if !places_overlap(&ret_path, &later_path)
+                        || !r.ancestors().iter().all(|anc| node_available(&r, anc))
+                    {
                         continue;
                     }
                     if exclusive {
@@ -585,6 +698,106 @@ impl Inspector<'_> {
                     .expr_type(*step_view, &expr)
                     .is_some_and(|t| resolve::lifetime_free_type(self.defs, &t))
             })
+    }
+
+    fn place_path(&self, mut view: usize, node: &SyntaxNode, decl: &Location) -> Vec<String> {
+        if self.source.edition < ra_ap_syntax::Edition::Edition2021 {
+            return Vec::new();
+        }
+        let mut cur_ty = self.decl_info(decl).ty;
+        let mut n = node.clone();
+        let mut path = Vec::new();
+        loop {
+            while let Some(p) = n.parent() {
+                if ast::ParenExpr::can_cast(p.kind())
+                    || ast::MacroExpr::can_cast(p.kind())
+                    || ast::MacroStmts::cast(p.clone())
+                        .and_then(|s| s.expr())
+                        .is_some_and(|e| e.syntax() == &n)
+                {
+                    n = p;
+                    continue;
+                }
+                if ast::PrefixExpr::cast(p.clone())
+                    .is_some_and(|e| e.op_kind() == Some(ast::UnaryOp::Deref))
+                {
+                    let Some(ct) = &cur_ty else {
+                        return path;
+                    };
+                    let resolved = resolve::ScopedType::resolve(self.defs, ct);
+                    let ast::Type::RefType(rt) = &resolved.ty else {
+                        return path;
+                    };
+                    let Some(inner) = rt.ty() else {
+                        return path;
+                    };
+                    cur_ty = Some(resolved.child(inner));
+                    path.push("*".to_owned());
+                    n = p;
+                    continue;
+                }
+                if let Some(f) = ast::FieldExpr::cast(p.clone())
+                    && f.expr().is_some_and(|e| e.syntax() == &n)
+                {
+                    let Some(fname) = f.name_ref() else {
+                        return path;
+                    };
+                    let Some(mut ct) = cur_ty.clone() else {
+                        return path;
+                    };
+                    loop {
+                        let resolved = resolve::ScopedType::resolve(self.defs, &ct);
+                        if let ast::Type::RefType(rt) = &resolved.ty {
+                            let Some(inner) = rt.ty() else {
+                                return path;
+                            };
+                            ct = resolved.child(inner);
+                            path.push("*".to_owned());
+                        } else {
+                            ct = resolved;
+                            break;
+                        }
+                    }
+                    let disjointable = match &ct.ty {
+                        ast::Type::TupleType(_) => true,
+                        ast::Type::PathType(pt) => pt.path().is_some_and(|pp| {
+                            let hits = symbol::lookup(
+                                self.defs,
+                                &ct.site,
+                                &resolve::path_name(&pp),
+                                Some(symbol::Namespace::Type),
+                                &mut std::collections::HashSet::new(),
+                            );
+                            matches!(
+                                hits.as_slice(),
+                                [b] if b.unresolved.is_none()
+                                    && b.declaration.node.kind() == SyntaxKind::STRUCT
+                                    && !has_repr_packed(&self.call.site, &b.declaration)
+                            )
+                        }),
+                        _ => false,
+                    };
+                    if !disjointable {
+                        return path;
+                    }
+                    let Some(next_ty) = resolve::field_type(self.defs, &ct, fname.text()) else {
+                        return path;
+                    };
+                    path.push(resolve::ident(fname.text()).to_owned());
+                    cur_ty = Some(next_ty);
+                    n = p;
+                    continue;
+                }
+                return path;
+            }
+            if view == 0 || view == self.call.views.start {
+                return path;
+            }
+            let (_, parent, call_site, _) =
+                self.analysis.macros.trees(view..view + 1).next().unwrap();
+            view = parent;
+            n = call_site.node.clone();
+        }
     }
 
     fn projected_place_is_copy(&self, r: &Location, node: &SyntaxNode, decl: &Location) -> bool {
