@@ -87,7 +87,12 @@ pub(super) fn choose(rows: &[(&Analysis, String)]) -> Option<String> {
 }
 
 impl Contract {
-    fn from_cases(signature: &ast::Fn, cases: &[&Analysis]) -> Result<Self> {
+    fn from_cases(
+        source: &crate::Source,
+        signature: &ast::Fn,
+        cases: &[&Analysis],
+    ) -> Result<Self> {
+        use ra_ap_syntax::AstNode;
         let mut common = Self {
             name: format!(
                 "{}Exit",
@@ -178,6 +183,22 @@ impl Contract {
             common.ty =
                 choose(&types).ok_or("exit value types cannot be distinguished by a caller cfg")?;
         }
+        if !common.exits.is_empty() || cases.iter().any(|a| !a.bindings.is_empty()) {
+            common.names.sources(source);
+            common.names.collect(signature.syntax());
+            for u in &common.uses {
+                common.names.collect(&fragment::file(u, source.edition)?);
+            }
+            #[cfg(feature = "expand")]
+            for a in cases {
+                common.names.0.extend(a.names.iter().cloned());
+                for call in &a.macros.calls {
+                    for (_, _, _, root) in a.macros.trees(call.views.clone()) {
+                        common.names.collect(root);
+                    }
+                }
+            }
+        }
         Ok(common)
     }
 
@@ -263,12 +284,12 @@ impl Selected<'_> {
             .collect::<Vec<_>>();
         if cases.is_empty() {
             let a = Analysis::new(self.source, &self.location, &region, &signature, &self.flow)?;
-            let common = Contract::from_cases(&signature, &[&a])?;
+            let common = Contract::from_cases(self.source, &signature, &[&a])?;
             let writes = common.writes(self.source, &signature, &[&a])?;
             return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
         }
         let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
-        let common = Contract::from_cases(&signature, &analyses)?;
+        let common = Contract::from_cases(self.source, &signature, &analyses)?;
         let writes = common.writes(self.source, &signature, &analyses)?;
         let mut output = None;
         for (facts, a) in cases {

@@ -17,7 +17,7 @@ pub(crate) struct Imports {
     destination: Location,
     pub uses: Vec<String>,
     pub has_locals: bool,
-    scope: Option<crate::expand::Scope>,
+    pub(super) scope: Option<crate::expand::Scope>,
     pub caller: Option<TextRange>,
     caller_leaves: HashSet<TextRange>,
     helper_leaves: HashSet<TextRange>,

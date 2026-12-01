@@ -29,7 +29,7 @@ use salsa::Durability;
 use triomphe::Arc;
 
 mod graph;
-pub(super) use graph::CallGraph;
+pub(crate) use graph::CallGraph;
 #[cfg(feature = "build")]
 pub(super) use graph::{File, Unit};
 
@@ -274,19 +274,24 @@ impl Scope {
         })
     }
 
-    #[cfg(feature = "build")]
-    pub fn has_value(&self, range: TextRange, name: &str) -> bool {
-        let ident = Name::new_root(crate::resolve::ident(name));
-        let Some((scope, hygiene)) = self.context(range, &ident) else {
-            return false;
-        };
-        let path = Path::from_known_path_with_no_generic(ModPath::from_segments(
-            PathKind::Plain,
-            std::iter::once(ident),
-        ));
-        resolver_for_scope(&self.db, self.owner, scope)
-            .resolve_path_in_value_ns_fully(&self.db, &path, hygiene)
-            .is_some()
+    pub fn names_at(
+        &self,
+        ranges: impl Iterator<Item = TextRange>,
+        names: &mut std::collections::HashSet<String>,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        let name = Name::new_root("");
+        for scope in ranges
+            .map(|r| self.context(r, &name).and_then(|(s, _)| s))
+            .filter(|s| seen.insert(*s))
+        {
+            names.extend(
+                resolver_for_scope(&self.db, self.owner, scope)
+                    .names_in_scope(&self.db)
+                    .into_keys()
+                    .map(|n| n.as_str().to_owned()),
+            );
+        }
     }
 
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {

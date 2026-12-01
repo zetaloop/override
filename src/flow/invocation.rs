@@ -284,48 +284,10 @@ fn wrap(
         .into());
     }
     let usage = capture::usage(source, rows)?;
-    let mut used = String::new();
-    super::append_sources(source, &mut used);
-    used.push_str(&signature.to_string());
-    for u in &contract.uses {
-        used.push_str(u);
-    }
     for &(a, c, _) in rows {
         capture::check(source, a, c, usage)?;
-        for (_, _, _, n) in a.macros.trees(c.views.clone()) {
-            used.push_str(&n.to_string());
-        }
     }
-    #[cfg(feature = "build")]
-    let cargo_scope = if source.input.is_some() {
-        call.site
-            .ancestors()
-            .into_iter()
-            .find_map(ast::Fn::cast)
-            .and_then(|owner| {
-                crate::expand::Scope::new(source, &call.site.at(owner.syntax().clone()))
-                    .ok()
-                    .flatten()
-            })
-    } else {
-        None
-    };
-    let call_range = call.site.range();
-    let in_cargo_scope = |candidate: &str| {
-        #[cfg(feature = "build")]
-        if let Some(s) = &cargo_scope {
-            return s.has_value(call_range, candidate);
-        }
-        let _ = (candidate, call_range);
-        false
-    };
-    let fresh = |base: &str| {
-        let mut name = base.to_owned();
-        while used.contains(&name) || in_cargo_scope(&name) {
-            name.insert(0, '_');
-        }
-        name
-    };
+    let mut fresh = contract.names.bindings();
     let slot = fresh("normal");
     let exit_var = fresh("exit");
     let outcome = fresh("outcome");

@@ -30,6 +30,15 @@ pub(crate) struct Import {
 }
 
 impl Binding {
+    #[cfg(feature = "expand")]
+    pub fn unresolved_glob(&self) -> Option<ast::UseTree> {
+        self.unresolved.as_ref()?;
+        self.imports
+            .iter()
+            .filter_map(|i| ast::UseTree::cast(i.leaf.node.clone()))
+            .find(|u| u.star_token().is_some())
+    }
+
     pub fn same_target(&self, other: &Self) -> bool {
         match (&self.unresolved, &other.unresolved) {
             (Some(left), Some(right)) => left == right,

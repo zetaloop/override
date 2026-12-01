@@ -21,7 +21,7 @@ mod builtin;
 pub(crate) mod cargo;
 mod project;
 mod scope;
-pub(crate) use scope::Scope;
+pub(crate) use scope::{CallGraph, Scope};
 
 const INPUT: u32 = 0;
 const DEFINITION: u32 = 1;
@@ -167,6 +167,35 @@ impl Macros {
             let v = &self.views[i - 1];
             (i, v.parent, &v.site, &v.expansion.root)
         })
+    }
+
+    pub fn binding_names(
+        &mut self,
+        source: &Source,
+        at: &Location,
+        range: TextRange,
+        local: Option<&Scope>,
+        names: &mut HashSet<String>,
+    ) -> Result<()> {
+        #[cfg(feature = "build")]
+        if self.graph.is_none() && source.input.is_some() {
+            self.graph = scope::CallGraph::for_source(source, at)?;
+        }
+        #[cfg(not(feature = "build"))]
+        let _ = source;
+        let scope = if let Some(graph) = &self.graph {
+            graph.binding_names(at, names);
+            Some(&graph.scope)
+        } else {
+            local
+        };
+        if let Some(scope) = scope {
+            scope.names_at(
+                std::iter::once(range).chain(self.calls.iter().map(|c| c.site.range())),
+                names,
+            );
+        }
+        Ok(())
     }
 
     fn load(&mut self, source: &Source) -> Result<()> {
@@ -318,6 +347,7 @@ impl Macros {
         if matches
             .iter()
             .any(|b| b.unresolved.is_none() || !b.imports.is_empty())
+            && !self.excludes_macro_globs(site, &name, &matches)
         {
             return Self::one(matches, &name);
         }
@@ -334,6 +364,17 @@ impl Macros {
             return self.global(site, &format!("{krate}::{name}"));
         }
         Err(format!("definition of `{name}!` is unavailable").into())
+    }
+
+    fn excludes_macro_globs(&self, site: &Location, name: &str, candidates: &[Binding]) -> bool {
+        !name.contains("::")
+            && self.graph.as_ref().is_some_and(|g| {
+                candidates
+                    .iter()
+                    .map(Binding::unresolved_glob)
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|globs| g.excludes_globs(site, name, Namespace::Macro, &globs))
+            })
     }
 
     pub fn expand(
@@ -389,7 +430,9 @@ impl Macros {
                 &resolve::path_name(&path),
                 Namespace::Macro,
             );
-            if let [route] = routes.as_slice() {
+            if let [route] = routes.as_slice()
+                && !self.excludes_macro_globs(at, &resolve::path_name(&path), &routes)
+            {
                 binding.imports.clone_from(&route.imports);
                 if route.unresolved.is_none()
                     && route.declaration.krate == binding.declaration.krate

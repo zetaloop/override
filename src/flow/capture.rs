@@ -355,6 +355,74 @@ impl<'a> Inspector<'a> {
         self.decls.borrow_mut().push(info.clone());
         info
     }
+
+    fn resolve_globs(&mut self) -> Result<()> {
+        let mounted = !self.source.dependencies.is_empty();
+        #[cfg(feature = "build")]
+        let mounted = mounted || self.source.input.is_some();
+        if !mounted
+            || !self.defs.iter().any(|d| {
+                ast::UseTree::cast(d.node.clone()).is_some_and(|u| u.star_token().is_some())
+            })
+        {
+            return Ok(());
+        }
+        let mut graph = None;
+        for d in self.decls.get_mut() {
+            if d.is_copy {
+                continue;
+            }
+            let Some(ty) = &d.ty else { continue };
+            let ast::Type::PathType(t) = &ty.ty else {
+                continue;
+            };
+            let Some(name) = t.path().and_then(|p| p.as_single_name_ref()) else {
+                continue;
+            };
+            let name = resolve::ident(name.text());
+            if !hir_def::builtin_type::BuiltinType::by_name(&hir_expand::name::Name::new_root(name))
+                .is_some_and(|t| t != hir_def::builtin_type::BuiltinType::Str)
+            {
+                continue;
+            }
+            let candidates = symbol::lookup(
+                self.defs,
+                &ty.site,
+                name,
+                Some(symbol::Namespace::Type),
+                &mut Default::default(),
+            );
+            let Some(globs) = candidates
+                .iter()
+                .map(symbol::Binding::unresolved_glob)
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if globs.is_empty() {
+                continue;
+            }
+            let graph = match &graph {
+                Some(g) => g,
+                None => {
+                    let Some(g) =
+                        crate::expand::CallGraph::for_source(self.source, &self.call.site)?
+                    else {
+                        break;
+                    };
+                    graph.insert(g)
+                }
+            };
+            if graph.excludes_globs(&ty.site, name, symbol::Namespace::Type, &globs) {
+                d.is_copy = true;
+                d.ty = Some(resolve::ScopedType::new(
+                    &ty.site,
+                    fragment::ty(&format!("::core::primitive::{name}"), ty.site.edition)?,
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn node_available(at: &Location, node: &SyntaxNode) -> bool {
@@ -441,7 +509,7 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
         .into_iter()
         .map(|(_, d)| d)
         .collect::<Vec<_>>();
-    let inspector = Inspector::new(source, a, c, &defs, usage);
+    let mut inspector = Inspector::new(source, a, c, &defs, usage);
     let mut refs = Vec::new();
     for (view, _, at, tree) in a.macros.trees(c.views.clone()) {
         let mut at = at.clone();
@@ -467,6 +535,7 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
                     )
                     && b.declaration.file_root() == &source.root
                 {
+                    inspector.decl_info(&b.declaration);
                     refs.push((
                         view,
                         at.clone(),
@@ -478,6 +547,7 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
             }
         }
     }
+    inspector.resolve_globs()?;
     for (view, at, node, decl, name) in &refs {
         let info = inspector.decl_info(decl);
         let is_owned = inspector.owned_use(*view, at, node)?;

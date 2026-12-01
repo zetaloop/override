@@ -26,13 +26,28 @@ pub(crate) struct Unit {
 pub(crate) struct CallGraph {
     inventory: Vec<Inventory>,
     world: std::rc::Rc<Case>,
-    pub(super) scope: Scope,
+    pub(in crate::expand) scope: Scope,
     crates: Vec<base_db::Crate>,
     caller: base_db::EditionedFileId,
     modules: std::collections::HashMap<FileId, String>,
 }
 
 impl CallGraph {
+    pub(in crate::expand) fn binding_names(
+        &self,
+        at: &Location,
+        names: &mut std::collections::HashSet<String>,
+    ) {
+        self.observe(0, "*", at, None);
+        for unit in &self.inventory {
+            names.extend(
+                unit.entries
+                    .iter()
+                    .map(|e| crate::resolve::ident(&e.name).to_owned()),
+            );
+        }
+    }
+
     pub fn new(source: &Source, site: &Location, units: &[Unit]) -> Option<Self> {
         let f = site.ancestors().into_iter().find_map(ast::Fn::cast)?;
         let mut db = Db::default();
@@ -153,10 +168,7 @@ impl CallGraph {
             modules,
         })
     }
-    pub(in crate::expand) fn for_source(
-        source: &Source,
-        site: &Location,
-    ) -> EditResult<Option<Self>> {
+    pub(crate) fn for_source(source: &Source, site: &Location) -> EditResult<Option<Self>> {
         #[cfg(feature = "build")]
         if let Some(input) = &source.input {
             let world = source.world.clone().unwrap_or_default();
@@ -256,7 +268,7 @@ impl CallGraph {
                 .cloned()
                 .unwrap_or_default();
         }
-        self.observe(from, &text, &origin);
+        self.observe(from, &text, &origin, Some(Namespace::Macro));
         let def = if let Some(id) = id {
             id.loc(db).def
         } else if let Some(tail) = text.strip_prefix("$crate::") {
@@ -327,6 +339,7 @@ struct Entry {
     name: String,
     import: Option<String>,
     exported: bool,
+    namespace: Option<Namespace>,
     local: Option<String>,
 }
 impl Inventory {
@@ -344,31 +357,48 @@ impl Inventory {
     }
     fn collect(&mut self, base: &str, guards: &[crate::condition::Predicate], root: SyntaxNode) {
         use ast::{HasAttrs, HasName};
+        use ra_ap_syntax::SyntaxKind;
         for node in root.descendants() {
-            let (name, import, exported) = if let Some(m) = ast::Macro::cast(node.clone()) {
-                let Some(n) = m.name() else { continue };
-                (
-                    n.to_string(),
-                    None,
-                    m.attrs()
-                        .any(|a| a.simple_name().as_deref() == Some("macro_export")),
-                )
-            } else if let Some(u) = ast::UseTree::cast(node.clone())
-                && u.use_tree_list().is_none()
-            {
-                let target = crate::resolve::import_path(&u);
-                let name = if u.star_token().is_some() {
-                    "*".into()
+            let (name, import, exported, namespace) =
+                if let Some(m) = ast::Macro::cast(node.clone()) {
+                    let Some(n) = m.name() else { continue };
+                    (
+                        n.to_string(),
+                        None,
+                        m.attrs()
+                            .any(|a| a.simple_name().as_deref() == Some("macro_export")),
+                        Some(Namespace::Macro),
+                    )
+                } else if let Some(u) = ast::UseTree::cast(node.clone())
+                    && u.use_tree_list().is_none()
+                {
+                    let target = crate::resolve::import_path(&u);
+                    let name = if u.star_token().is_some() {
+                        "*".into()
+                    } else {
+                        u.rename()
+                            .and_then(|r| r.name())
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| target.rsplit("::").next().unwrap_or("").into())
+                    };
+                    (name, Some(target), false, None)
                 } else {
-                    u.rename()
-                        .and_then(|r| r.name())
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| target.rsplit("::").next().unwrap_or("").into())
+                    let namespace = match node.kind() {
+                        SyntaxKind::STRUCT
+                        | SyntaxKind::ENUM
+                        | SyntaxKind::UNION
+                        | SyntaxKind::TRAIT
+                        | SyntaxKind::TYPE_ALIAS => Namespace::Type,
+                        SyntaxKind::CONST | SyntaxKind::STATIC | SyntaxKind::VARIANT => {
+                            Namespace::Value
+                        }
+                        _ => continue,
+                    };
+                    let Some(name) = node.children().find_map(ast::Name::cast) else {
+                        continue;
+                    };
+                    (name.to_string(), None, false, Some(namespace))
                 };
-                (name, Some(target), false)
-            } else {
-                continue;
-            };
             let mut mods = node
                 .ancestors()
                 .filter_map(ast::Module::cast)
@@ -393,13 +423,55 @@ impl Inventory {
                 name,
                 import,
                 exported,
+                namespace,
                 local,
             });
         }
     }
 }
 impl CallGraph {
-    fn observe(&self, from: usize, raw: &str, origin: &Location) {
+    pub(crate) fn excludes_globs(
+        &self,
+        origin: &Location,
+        name: &str,
+        namespace: Namespace,
+        globs: &[ast::UseTree],
+    ) -> bool {
+        if globs.is_empty() || !origin.krate.is_empty() {
+            return false;
+        }
+        self.observe(0, name, origin, Some(namespace));
+        let symbol = Name::new_root(name);
+        let scope = self
+            .scope
+            .context(origin.range(), &symbol)
+            .and_then(|(scope, _)| scope);
+        let db = &self.scope.db;
+        let resolver = resolver_for_scope(db, self.scope.owner, scope);
+        globs.iter().all(|u| {
+            let Ok(path) = crate::fragment::path(&crate::symbol::import_target(u), origin.edition)
+            else {
+                return false;
+            };
+            ModPath::from_src(db, path, &mut |_| span::SyntaxContext::root(origin.edition))
+                .is_some_and(|p| {
+                    let Some(TypeNs::ModuleId(module)) = resolver.resolve_path_in_type_ns_fully(
+                        db,
+                        &Path::from_known_path_with_no_generic(p),
+                    ) else {
+                        return false;
+                    };
+                    let member = module.def_map(db)[module].scope.get(&symbol);
+                    match namespace {
+                        Namespace::Macro => member.macros.is_none(),
+                        Namespace::Type => member.types.is_none(),
+                        Namespace::Value => member.values.is_none(),
+                    }
+                })
+        })
+    }
+
+    fn observe(&self, from: usize, raw: &str, origin: &Location, namespace: Option<Namespace>) {
         use ast::HasName;
         let function = origin
             .ancestors()
@@ -444,6 +516,9 @@ impl CallGraph {
             }
             let (module, member) = path.rsplit_once("::").unwrap_or(("", path));
             for e in &inventory.entries {
+                if e.namespace.is_some() && e.namespace != namespace {
+                    continue;
+                }
                 let export = module.is_empty() && e.exported && e.name == member;
                 if !export && e.local.is_some() && (i != from || e.local != function) {
                     continue;

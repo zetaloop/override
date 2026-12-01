@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ra_ap_syntax::{
     AstNode, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, ast,
     ast::{HasName, HasVisibility, make},
@@ -444,7 +446,8 @@ pub(crate) struct Analysis {
     bindings: Vec<(String, ast::Pat)>,
     facts: std::collections::BTreeMap<String, bool>,
     world: Option<std::rc::Rc<crate::condition::Case>>,
-    used: String,
+    #[cfg(feature = "expand")]
+    names: HashSet<String>,
     direct: bool,
 }
 
@@ -630,22 +633,23 @@ impl Analysis {
         }
         let mut changes = Vec::new();
         let retained = imports.partition(region, &mut changes, &definitions)?;
-        let mut used = String::new();
-        append_sources(source, &mut used);
-        #[cfg(all(feature = "build", feature = "expand"))]
-        if source.input.is_some()
-            && let Some(r) = region.first().map(|e| e.text_range())
-            && let Some(owner) = location.ancestors().into_iter().find_map(ast::Fn::cast)
-            && let Ok(Some(s)) =
-                crate::expand::Scope::new(source, &location.at(owner.syntax().clone()))
-        {
-            let mut probe = "value".to_owned();
-            while s.has_value(r, &probe) {
-                used.push(' ');
-                used.push_str(&probe);
-                probe.insert(0, '_');
+        #[cfg(feature = "expand")]
+        let (macros, names) = {
+            let mut macros = macros;
+            let mut names = HashSet::new();
+            if (options.control_flow || !bindings.is_empty())
+                && let Some(first) = region.first()
+            {
+                macros.binding_names(
+                    source,
+                    location,
+                    first.text_range(),
+                    imports.scope.as_ref(),
+                    &mut names,
+                )?;
             }
-        }
+            (macros, names)
+        };
         Ok(Self {
             facts,
             world: source.world.clone(),
@@ -658,7 +662,8 @@ impl Analysis {
             retained,
             imports: changes,
             bindings,
-            used,
+            #[cfg(feature = "expand")]
+            names,
             direct: false,
         })
     }
@@ -865,18 +870,7 @@ impl Analysis {
             value = container.wrap(&value);
             call.push('?');
         }
-        let mut used = self.used.clone();
-        used.push_str(&signature.to_string());
-        for u in &contract.uses {
-            used.push_str(u);
-        }
-        let fresh = |base: &str| {
-            let mut candidate = base.to_owned();
-            while used.contains(&candidate) {
-                candidate.insert(0, '_');
-            }
-            candidate
-        };
+        let mut fresh = contract.names.bindings();
         let val = fresh("value");
         if !exits.is_empty() {
             let mut arms = vec![format!(
@@ -1043,6 +1037,7 @@ pub(crate) struct Contract {
     exits: Vec<Exit>,
     container: Option<Container>,
     uses: Vec<String>,
+    names: Names,
 }
 
 impl Contract {
@@ -1064,12 +1059,41 @@ impl Contract {
     }
 }
 
-pub(super) fn append_sources(source: &Source, out: &mut String) {
-    for r in source.roots() {
-        out.push_str(&r.node.to_string());
+#[derive(Default)]
+struct Names(HashSet<String>);
+
+impl Names {
+    fn collect(&mut self, node: &SyntaxNode) {
+        self.0.extend(
+            node.descendants_with_tokens()
+                .filter_map(|e| e.into_token())
+                .filter(|t| t.kind() == SyntaxKind::IDENT)
+                .map(|t| resolve::ident(t.text()).to_owned()),
+        );
     }
-    #[cfg(feature = "expand")]
-    for (_, dep) in &source.dependencies {
-        append_sources(dep, out);
+
+    fn sources(&mut self, source: &Source) {
+        let mut pending = vec![source];
+        let mut seen = HashSet::new();
+        while let Some(source) = pending.pop() {
+            if seen.insert(std::ptr::from_ref(source)) {
+                for root in source.roots() {
+                    self.collect(&root.node);
+                }
+                #[cfg(feature = "expand")]
+                pending.extend(source.dependencies.iter().map(|(_, dep)| dep.as_ref()));
+            }
+        }
+    }
+
+    fn bindings(&self) -> impl FnMut(&str) -> String {
+        let mut bound = HashSet::new();
+        move |base| {
+            let mut name = base.to_owned();
+            while self.0.contains(&name) || !bound.insert(name.clone()) {
+                name.insert(0, '_');
+            }
+            name
+        }
     }
 }
