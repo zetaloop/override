@@ -583,11 +583,26 @@ impl Analysis {
                             let expression = ast::ReturnExpr::cast(jump.location.node.clone())
                                 .and_then(|expression| expression.expr());
                             Some(
-                                if let Some(ty) = return_type(&jump.target).or_else(|| {
-                                    expression.as_ref().and_then(|expression| {
-                                        resolve::value_type(source, &jump.location, expression)
+                                if let Some(ty) = return_type(&jump.target)
+                                    .and_then(|ty| {
+                                        resolve::retarget_type(
+                                            source,
+                                            &jump.target,
+                                            &imports.destination,
+                                            ty,
+                                        )
                                     })
-                                }) {
+                                    .or_else(|| {
+                                        expression.as_ref().and_then(|expression| {
+                                            resolve::value_type(
+                                                source,
+                                                &jump.location,
+                                                &imports.destination,
+                                                expression,
+                                            )
+                                        })
+                                    })
+                                {
                                     ty.to_string()
                                 } else if expression.is_none() {
                                     "()".to_owned()
@@ -611,14 +626,38 @@ impl Analysis {
                                     )
                                 })
                                 .collect::<Vec<_>>();
-                            breaks.iter().find_map(|(candidate, expression)| expression.as_ref().map(|expression| (*candidate, expression)))
-                            .map(|(candidate, expression)| {
-                                if breaks.iter().any(|(_, expression)| expression.is_none()) {
-                                    return Ok("()".to_owned());
-                                }
-                                resolve::expected_type(&candidate.target).or_else(|| resolve::value_type(source, &candidate.location, expression))
-                                    .map(|ty| ty.to_string()).ok_or("break value needs a declared type in its destination or expression")
-                            }).transpose()?
+                            breaks
+                                .iter()
+                                .find_map(|(candidate, expression)| {
+                                    expression.as_ref().map(|expression| (*candidate, expression))
+                                })
+                                .map(|(candidate, expression)| {
+                                    if breaks.iter().any(|(_, expression)| expression.is_none()) {
+                                        return Ok("()".to_owned());
+                                    }
+                                    resolve::expected_type(&candidate.target)
+                                        .and_then(|ty| {
+                                            resolve::retarget_type(
+                                                source,
+                                                &candidate.target,
+                                                &imports.destination,
+                                                ty,
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            resolve::value_type(
+                                                source,
+                                                &candidate.location,
+                                                &imports.destination,
+                                                expression,
+                                            )
+                                        })
+                                        .map(|ty| ty.to_string())
+                                        .ok_or(
+                                            "break value needs a declared type in its destination or expression",
+                                        )
+                                })
+                                .transpose()?
                         }
                         Action::Continue(_) => None,
                     };

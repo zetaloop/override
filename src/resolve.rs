@@ -493,54 +493,6 @@ fn paths(location: &Location, name: &str) -> Vec<String> {
     paths
 }
 
-fn expression_type(location: &Location, expression: &ast::Expr) -> Option<ast::Type> {
-    match expression {
-        ast::Expr::RefExpr(reference) => {
-            let ty = expression_type(location, &reference.expr()?)?;
-            fragment::ty(
-                &format!(
-                    "&{}{}",
-                    if reference.mut_token().is_some() {
-                        "mut "
-                    } else {
-                        ""
-                    },
-                    ty
-                ),
-                location.edition,
-            )
-            .ok()
-        }
-        ast::Expr::ParenExpr(paren) => expression_type(location, &paren.expr()?),
-        ast::Expr::CastExpr(cast) => cast.ty(),
-        ast::Expr::PathExpr(path) => {
-            let name = path_name(&path.path()?);
-            if name == "self" {
-                return location
-                    .ancestors()
-                    .into_iter()
-                    .find_map(ast::Impl::cast)?
-                    .self_ty();
-            }
-            let (binding, _) = symbol::locals(
-                &location.at(expression.syntax().clone()),
-                &name,
-                Some(Namespace::Value),
-            )?;
-            let parent = binding.node.parent()?;
-            if let Some(parameter) = ast::Param::cast(parent.clone()) {
-                return parameter.ty();
-            }
-            let declaration = ast::LetStmt::cast(parent)?;
-            declaration.ty().or_else(|| {
-                let initializer = declaration.initializer()?;
-                expression_type(&binding.at(initializer.syntax().clone()), &initializer)
-            })
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn expected_type(location: &Location) -> Option<ast::Type> {
     let mut node = location.node.clone();
     loop {
@@ -664,16 +616,213 @@ impl ScopedType {
     }
 
     fn render(&self, defs: &[Location], target: &Location) -> Option<String> {
-        type_text_with(defs, &self.site, self.ty.syntax(), |name, segment| {
-            let Some((_, binding)) = self.env.iter().find(|(k, _)| k == name) else {
-                return Some(None);
+        self.render_inner(defs, target, &mut Vec::new())
+    }
+
+    fn render_inner(
+        &self,
+        defs: &[Location],
+        target: &Location,
+        seen_aliases: &mut Vec<Location>,
+    ) -> Option<String> {
+        self.render_node(defs, target, self.ty.syntax(), seen_aliases)
+    }
+
+    fn render_node(
+        &self,
+        defs: &[Location],
+        target: &Location,
+        node: &SyntaxNode,
+        seen_aliases: &mut Vec<Location>,
+    ) -> Option<String> {
+        if let Some(lt) = ast::Lifetime::cast(node.clone()) {
+            let raw = lt.text();
+            return Some(match self.env.iter().find(|(k, _)| k == raw) {
+                Some((_, GenericBinding::Lifetime(s))) => s.clone(),
+                _ => raw.to_owned(),
+            });
+        }
+        if let Some(ca) = ast::ConstArg::cast(node.clone()) {
+            let expr = ca.expr()?;
+            let arg = constant::Argument::new(&self.site, expr.syntax().clone(), self.env.clone());
+            return if node
+                .parent()
+                .is_some_and(|p| ast::ArrayType::can_cast(p.kind()))
+            {
+                arg.render_expr(defs, target)
+            } else {
+                arg.render_const_arg(defs, target)
             };
-            Some(Some(match binding {
-                GenericBinding::Type(ty) => ty.render(defs, target)?,
-                GenericBinding::Lifetime(s) => s.clone(),
-                GenericBinding::Const(arg) => arg.render(defs, target, segment)?,
-            }))
-        })
+        }
+        if let Some(path) = ast::Path::cast(node.clone())
+            && path.qualifier().is_none()
+            && path
+                .segment()
+                .is_some_and(|s| s.generic_arg_list().is_none() && s.type_anchor().is_none())
+            && node.parent().is_some_and(|p| ast::Path::can_cast(p.kind()))
+            && let Some((_, GenericBinding::Type(ty))) =
+                self.env.iter().find(|(k, _)| k == &path_name(&path))
+        {
+            return Some(format!(
+                "<{}>",
+                ty.render_inner(defs, target, seen_aliases)?
+            ));
+        }
+        if let Some(pt) = ast::PathType::cast(node.clone()) {
+            let path = pt.path()?;
+            let mut root = path.clone();
+            while let Some(q) = root.qualifier() {
+                root = q;
+            }
+            let root_in_env = root
+                .segment()
+                .is_some_and(|s| s.generic_arg_list().is_none() && s.type_anchor().is_none())
+                && self.env.iter().any(|(k, _)| k == &path_name(&root));
+            let simple_segments = path.segments().all(|s| s.type_anchor().is_none())
+                && path
+                    .qualifier()
+                    .is_none_or(|q| q.segments().all(|s| s.generic_arg_list().is_none()));
+            if path.qualifier().is_none()
+                && path
+                    .segment()
+                    .is_some_and(|s| s.generic_arg_list().is_none() && s.type_anchor().is_none())
+                && let Some((_, binding)) = self.env.iter().find(|(k, _)| k == &path_name(&path))
+            {
+                return match binding {
+                    GenericBinding::Type(ty) => ty.render_inner(defs, target, seen_aliases),
+                    GenericBinding::Lifetime(s) => Some(s.clone()),
+                    GenericBinding::Const(arg) => arg.render(defs, target, path.segment().as_ref()),
+                };
+            }
+            if !root_in_env && simple_segments {
+                let bare = path_name(&path);
+                let type_hits = symbol::lookup(
+                    defs,
+                    &self.site,
+                    &bare,
+                    Some(Namespace::Type),
+                    &mut HashSet::new(),
+                );
+                if node
+                    .parent()
+                    .is_some_and(|p| ast::TypeArg::can_cast(p.kind()))
+                    && path.segment().and_then(|s| s.generic_arg_list()).is_none()
+                    && !matches!(type_hits.as_slice(), [tb] if tb.unresolved.is_none())
+                {
+                    let val_hits = symbol::lookup(
+                        defs,
+                        &self.site,
+                        &bare,
+                        Some(Namespace::Value),
+                        &mut HashSet::new(),
+                    );
+                    if matches!(
+                        val_hits.as_slice(),
+                        [vb] if vb.unresolved.is_none()
+                            && matches!(
+                                vb.declaration.node.kind(),
+                                SyntaxKind::CONST | SyntaxKind::CONST_PARAM
+                            )
+                    ) {
+                        return constant::Argument::new(
+                            &self.site,
+                            path.syntax().clone(),
+                            self.env.clone(),
+                        )
+                        .render(defs, target, path.segment().as_ref());
+                    }
+                }
+                if bare == "Self" {
+                    return Some(path.to_string());
+                }
+                if let [b] = type_hits.as_slice() {
+                    let decl = &b.declaration;
+                    let same = symbol::lookup(
+                        defs,
+                        target,
+                        &bare,
+                        Some(Namespace::Type),
+                        &mut HashSet::new(),
+                    );
+                    let keep_rel = (!bare.starts_with("self::") && !bare.starts_with("super::"))
+                        || module_path(&self.site) == module_path(target);
+                    let keep_head = keep_rel
+                        && matches!(
+                            same.as_slice(),
+                            [found] if found.same_target(b)
+                                && (!bare.contains("::")
+                                    || b.unresolved.is_some()
+                                    || !found.imports.is_empty()
+                                    || constant::accessible(decl, target))
+                        )
+                        || b.unresolved.is_none() && ast::TypeParam::can_cast(decl.node.kind());
+                    if !keep_head
+                        && b.unresolved.is_none()
+                        && let Some(alias) = ast::TypeAlias::cast(decl.node.clone())
+                        && !constant::accessible(decl, target)
+                    {
+                        if seen_aliases.contains(decl) {
+                            return None;
+                        }
+                        let next = Self {
+                            site: decl.clone(),
+                            ty: alias.ty()?,
+                            env: bind_generics(self, decl, &pt)?,
+                        };
+                        seen_aliases.push(decl.clone());
+                        let out = next.render_inner(defs, target, seen_aliases);
+                        seen_aliases.pop();
+                        return out;
+                    }
+                    let head = if keep_head {
+                        bare
+                    } else if let Some(external) = &b.unresolved {
+                        if b.imports.is_empty()
+                            && path.as_single_name_ref().is_some()
+                            && matches!(
+                                same.as_slice(),
+                                [other] if other.unresolved.is_some() && other.imports.is_empty()
+                            )
+                        {
+                            bare
+                        } else if !b.imports.is_empty() || bare.starts_with("::") {
+                            format!("::{}", external.trim_start_matches("::"))
+                        } else if bare.starts_with("self::") || bare.starts_with("super::") {
+                            format!("crate::{}", absolute(&bare, &module_path(&self.site)))
+                        } else {
+                            bare
+                        }
+                    } else if constant::accessible(decl, target) {
+                        let full = [decl.module.clone(), qualified(decl)]
+                            .into_iter()
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        format!("crate::{full}")
+                    } else {
+                        return None;
+                    };
+                    return Some(
+                        if let Some(args) = path.segment().and_then(|s| s.generic_arg_list()) {
+                            format!(
+                                "{head}{}",
+                                self.render_node(defs, target, args.syntax(), seen_aliases)?
+                            )
+                        } else {
+                            head
+                        },
+                    );
+                }
+            }
+        }
+        node.children_with_tokens()
+            .map(|child| match child {
+                ra_ap_syntax::NodeOrToken::Token(t) => Some(t.text().to_owned()),
+                ra_ap_syntax::NodeOrToken::Node(n) => {
+                    self.render_node(defs, target, &n, seen_aliases)
+                }
+            })
+            .collect()
     }
 }
 
@@ -683,10 +832,77 @@ pub(crate) fn scoped_value_type(
     location: &Location,
     expression: &ast::Expr,
 ) -> Option<ScopedType> {
-    if let Some(ty) = expression_type(location, expression) {
-        return Some(ScopedType::new(location, ty));
-    }
     match expression {
+        ast::Expr::RefExpr(reference) => {
+            let inner_expr = reference.expr()?;
+            let inner = scoped_value_type(
+                source,
+                defs,
+                &location.at(inner_expr.syntax().clone()),
+                &inner_expr,
+            )?;
+            let ty = fragment::ty(
+                &format!(
+                    "&{}{}",
+                    if reference.mut_token().is_some() {
+                        "mut "
+                    } else {
+                        ""
+                    },
+                    inner.ty
+                ),
+                inner.site.edition,
+            )
+            .ok()?;
+            Some(inner.child(ty))
+        }
+        ast::Expr::ParenExpr(paren) => {
+            let inner = paren.expr()?;
+            scoped_value_type(source, defs, &location.at(inner.syntax().clone()), &inner)
+        }
+        ast::Expr::CastExpr(cast) => Some(ScopedType::new(
+            &location.at(expression.syntax().clone()),
+            cast.ty()?,
+        )),
+        ast::Expr::PathExpr(path) => {
+            let name = path_name(&path.path()?);
+            if name == "self" {
+                let imp = location.ancestors().into_iter().find_map(ast::Impl::cast)?;
+                return Some(ScopedType::new(
+                    &location.at(imp.syntax().clone()),
+                    imp.self_ty()?,
+                ));
+            }
+            if let Some((binding, _)) = symbol::locals(
+                &location.at(expression.syntax().clone()),
+                &name,
+                Some(Namespace::Value),
+            ) {
+                let parent = binding.node.parent()?;
+                if let Some(parameter) = ast::Param::cast(parent.clone()) {
+                    return Some(ScopedType::new(&binding, parameter.ty()?));
+                }
+                let declaration = ast::LetStmt::cast(parent)?;
+                if let Some(ty) = declaration.ty() {
+                    return Some(ScopedType::new(&binding, ty));
+                }
+                let initializer = declaration.initializer()?;
+                return scoped_value_type(
+                    source,
+                    defs,
+                    &binding.at(initializer.syntax().clone()),
+                    &initializer,
+                );
+            }
+            let declaration = call_declaration(
+                source,
+                &location.at(expression.syntax().clone()),
+                ast::Fn::can_cast,
+            )
+            .ok()?;
+            let ty = ast::Fn::cast(declaration.node.clone())?.ret_type()?.ty()?;
+            Some(ScopedType::new(&declaration, ty))
+        }
         ast::Expr::BlockExpr(block) if block.modifier().is_none() => {
             let tail = block.stmt_list()?.tail_expr()?;
             scoped_value_type(source, defs, &location.at(tail.syntax().clone()), &tail)
@@ -726,25 +942,35 @@ pub(crate) fn scoped_value_type(
     }
 }
 
-pub(crate) fn value_type(
+pub(crate) fn retarget_type(
     source: &Source,
-    location: &Location,
-    expression: &ast::Expr,
+    site: &Location,
+    target: &Location,
+    ty: ast::Type,
 ) -> Option<ast::Type> {
-    if let Some(ty) = expression_type(location, expression) {
-        return Some(ty);
-    }
-    if let ast::Expr::BlockExpr(block) = expression
-        && block.modifier().is_none()
-    {
-        let tail = block.stmt_list()?.tail_expr()?;
-        return value_type(source, &location.at(tail.syntax().clone()), &tail);
-    }
     let defs = declarations(source)
         .into_iter()
         .map(|(_, at)| at)
         .collect::<Vec<_>>();
-    scoped_value_type(source, &defs, location, expression)?.to_ast(&defs, location)
+    let origin = if ty.syntax().ancestors().last().as_ref() == Some(&site.root) {
+        site.at(ty.syntax().clone())
+    } else {
+        site.clone()
+    };
+    ScopedType::new(&origin, ty).to_ast(&defs, target)
+}
+
+pub(crate) fn value_type(
+    source: &Source,
+    location: &Location,
+    target: &Location,
+    expression: &ast::Expr,
+) -> Option<ast::Type> {
+    let defs = declarations(source)
+        .into_iter()
+        .map(|(_, at)| at)
+        .collect::<Vec<_>>();
+    scoped_value_type(source, &defs, location, expression)?.to_ast(&defs, target)
 }
 
 fn bind_generics(
@@ -1044,28 +1270,11 @@ pub(crate) fn type_text(
     node: &SyntaxNode,
     substitutions: &[(String, String)],
 ) -> String {
+    let imports = imports(context);
     let definitions = declarations(source)
         .into_iter()
         .map(|(_, at)| at)
         .collect::<Vec<_>>();
-    type_text_with(&definitions, context, node, |name, _| {
-        Some(
-            substitutions
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone()),
-        )
-    })
-    .unwrap()
-}
-
-fn type_text_with(
-    definitions: &[Location],
-    context: &Location,
-    node: &SyntaxNode,
-    mut substitute: impl FnMut(&str, Option<&ast::PathSegment>) -> Option<Option<String>>,
-) -> Option<String> {
-    let imports = imports(context);
     let generics = context
         .ancestors()
         .into_iter()
@@ -1113,11 +1322,11 @@ fn type_text_with(
                 .iter()
                 .find(|(range, _)| range.contains_range(token.text_range()))
             {
-                return Some(if range.start() == token.text_range().start() {
+                return if range.start() == token.text_range().start() {
                     text.clone()
                 } else {
                     String::new()
-                });
+                };
             }
             let name = token.text();
             let segment = token
@@ -1131,29 +1340,28 @@ fn type_text_with(
                 .parent()
                 .is_some_and(|node| ast::Lifetime::can_cast(node.kind()));
             if (head || lifetime)
-                && let Some(value) = substitute(name, segment.as_ref())?
+                && let Some((_, value)) = substitutions
+                    .iter()
+                    .find(|(parameter, _)| parameter == name)
             {
-                return Some(
-                    if head
-                        && segment.is_some_and(|segment| {
-                            segment
-                                .parent_path()
-                                .syntax()
-                                .parent()
-                                .is_some_and(|parent| ast::Path::can_cast(parent.kind()))
-                        })
-                    {
-                        format!("<{value}>")
-                    } else {
-                        value
-                    },
-                );
+                return if head
+                    && segment.is_some_and(|segment| {
+                        segment
+                            .parent_path()
+                            .syntax()
+                            .parent()
+                            .is_some_and(|parent| ast::Path::can_cast(parent.kind()))
+                    }) {
+                    format!("<{value}>")
+                } else {
+                    value.clone()
+                };
             }
             if !head || generics.contains(name) || name == "Self" {
-                return Some(name.to_owned());
+                return name.to_owned();
             }
             let bindings = symbol::lookup(
-                definitions,
+                &definitions,
                 context,
                 name,
                 Some(Namespace::Type),
@@ -1168,25 +1376,22 @@ fn type_text_with(
                     .ancestors()
                     .any(|node| ast::StmtList::can_cast(node.kind()))
                 {
-                    return Some(name.to_owned());
+                    return name.to_owned();
                 }
                 let full = [declaration.module.clone(), qualified(declaration)]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join("::");
-                return Some(format!("crate::{full}"));
+                return format!("crate::{full}");
             }
             if let Some((_, target)) = imports.iter().find(|(alias, _)| alias == name) {
                 if target.starts_with("self::") || target.starts_with("super::") {
-                    return Some(format!(
-                        "crate::{}",
-                        absolute(target, &module_path(context))
-                    ));
+                    return format!("crate::{}", absolute(target, &module_path(context)));
                 }
-                return Some(target.clone());
+                return target.clone();
             }
-            Some(name.to_owned())
+            name.to_owned()
         })
         .collect()
 }

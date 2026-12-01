@@ -14,7 +14,7 @@ use crate::{
 
 pub(crate) struct Imports {
     moved: Location,
-    destination: Location,
+    pub(super) destination: Location,
     pub uses: Vec<String>,
     pub has_locals: bool,
     pub(super) scope: Option<crate::expand::Scope>,

@@ -99,7 +99,7 @@ pub(crate) fn qualifier(
         });
     }
     let receiver = call.receiver().ok_or("call has no receiver")?;
-    let mut ty = super::value_type(source, at, &receiver)
+    let mut ty = super::value_type(source, at, at, &receiver)
         .ok_or("receiver type is unavailable; bind the method to its owning type")?;
     while let ast::Type::RefType(r) = &ty {
         ty = r.ty().ok_or("missing receiver type")?;

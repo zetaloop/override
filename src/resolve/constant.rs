@@ -164,24 +164,43 @@ impl Argument {
             })
     }
 
+    pub(super) fn render_expr(&self, defs: &[Location], target: &Location) -> Option<String> {
+        let text = self.text(defs, target, &mut Vec::new())?;
+        fragment::expression(&text, target.edition).ok()?;
+        Some(text)
+    }
+
+    pub(super) fn render_const_arg(&self, defs: &[Location], target: &Location) -> Option<String> {
+        let text = self.render_expr(defs, target)?;
+        let expr = fragment::expression(&text, target.edition).ok()?;
+        if matches!(&expr, ast::Expr::Literal(_) | ast::Expr::BlockExpr(_))
+            || matches!(
+                &expr,
+                ast::Expr::PathExpr(p) if p.path().and_then(|p| p.as_single_name_ref()).is_some()
+            )
+        {
+            Some(text)
+        } else {
+            Some(format!("{{ {text} }}"))
+        }
+    }
+
     pub(super) fn render(
         &self,
         defs: &[Location],
         target: &Location,
         segment: Option<&ast::PathSegment>,
     ) -> Option<String> {
-        let text = self.text(defs, target, &mut Vec::new())?;
-        let expr = fragment::expression(&text, target.edition).ok()?;
         let parent = segment?.parent_path().syntax().parent()?;
         if ast::PathType::can_cast(parent.kind())
             && parent
                 .parent()
                 .is_some_and(|p| ast::TypeArg::can_cast(p.kind()))
-            && !matches!(&expr, ast::Expr::Literal(_) | ast::Expr::BlockExpr(_))
-            && !matches!(&expr, ast::Expr::PathExpr(p) if p.path().and_then(|p| p.as_single_name_ref()).is_some())
         {
-            return Some(format!("{{ {text} }}"));
+            return self.render_const_arg(defs, target);
         }
+        let text = self.render_expr(defs, target)?;
+        let expr = fragment::expression(&text, target.edition).ok()?;
         Some(
             if parent
                 .parent()
@@ -211,8 +230,11 @@ impl Argument {
                     let decl = &b.declaration;
                     let same =
                         symbol::lookup(defs, target, &name, Some(*ns), &mut Default::default());
-                    if matches!(same.as_slice(),[found] if found.same_target(b)
-                        && (b.unresolved.is_some() || !found.imports.is_empty() || accessible(decl, target)))
+                    let keep_rel = (!name.starts_with("self::") && !name.starts_with("super::"))
+                        || module_path(&self.site) == module_path(target);
+                    if keep_rel
+                        && matches!(same.as_slice(), [found] if found.same_target(b)
+                            && (!name.contains("::") || b.unresolved.is_some() || !found.imports.is_empty() || accessible(decl, target)))
                         || b.unresolved.is_none() && ast::ConstParam::can_cast(decl.node.kind())
                     {
                         return Some(path.to_string());
@@ -265,7 +287,7 @@ impl Argument {
     }
 }
 
-fn accessible(decl: &Location, target: &Location) -> bool {
+pub(super) fn accessible(decl: &Location, target: &Location) -> bool {
     if decl
         .ancestors()
         .iter()
