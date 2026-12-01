@@ -54,6 +54,7 @@ impl CallGraph {
         base_db::set_all_crates_with_durability(&mut db, [], Durability::HIGH);
         base_db::LibraryRoots::new(&db, Default::default());
         base_db::LocalRoots::new(&db, Default::default());
+        hir_expand::proc_macro::ProcMacros::init_default(&db, Durability::HIGH);
         hir_def::set_expand_proc_attr_macros(&mut db, false);
         let ws = Arc::new(CrateWorkspaceData {
             target: Err("virtual crate".into()),
@@ -330,6 +331,7 @@ struct Inventory {
     owner: String,
     aliases: Vec<String>,
     edges: Vec<(String, usize)>,
+    modules: std::collections::HashSet<String>,
     entries: Vec<Entry>,
 }
 struct Entry {
@@ -344,10 +346,19 @@ struct Entry {
 }
 impl Inventory {
     fn new(unit: &Unit) -> Self {
+        let mut modules = std::collections::HashSet::from([String::new()]);
+        for file in &unit.files {
+            let mut cur = file.module.as_str();
+            while !cur.is_empty() {
+                modules.insert(cur.to_owned());
+                cur = cur.rsplit_once("::").map_or("", |(p, _)| p);
+            }
+        }
         let mut inventory = Self {
             owner: unit.world.clone(),
             aliases: unit.available.clone(),
             edges: unit.deps.clone(),
+            modules,
             entries: Vec::new(),
         };
         for file in &unit.files {
@@ -359,6 +370,19 @@ impl Inventory {
         use ast::{HasAttrs, HasName};
         use ra_ap_syntax::SyntaxKind;
         for node in root.descendants() {
+            let mut mods = node
+                .ancestors()
+                .skip(1)
+                .filter_map(ast::Module::cast)
+                .filter_map(|m| m.name())
+                .map(|n| crate::resolve::ident(n.text()).to_owned())
+                .collect::<Vec<_>>();
+            mods.reverse();
+            let module = std::iter::once(base.to_owned())
+                .chain(mods)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("::");
             let (name, import, exported, namespace) =
                 if let Some(m) = ast::Macro::cast(node.clone()) {
                     let Some(n) = m.name() else { continue };
@@ -369,6 +393,33 @@ impl Inventory {
                             .any(|a| a.simple_name().as_deref() == Some("macro_export")),
                         Some(Namespace::Macro),
                     )
+                } else if let Some(ext) = ast::ExternCrate::cast(node.clone()) {
+                    let Some(orig) = ext.name_ref() else { continue };
+                    let alias = ext
+                        .rename()
+                        .and_then(|r| r.name())
+                        .map_or_else(|| orig.to_string(), |n| n.to_string());
+                    let target = if orig.text() == "self" {
+                        "crate".into()
+                    } else {
+                        format!("::{orig}")
+                    };
+                    if ext
+                        .attrs()
+                        .any(|a| a.simple_name().as_deref() == Some("macro_use"))
+                    {
+                        self.entries.push(Entry {
+                            module: String::new(),
+                            file_guards: guards.to_vec(),
+                            node: node.clone(),
+                            name: "*".into(),
+                            import: Some(target.clone()),
+                            exported: false,
+                            namespace: Some(Namespace::Macro),
+                            local: None,
+                        });
+                    }
+                    (alias, Some(target), false, Some(Namespace::Type))
                 } else if let Some(u) = ast::UseTree::cast(node.clone())
                     && u.use_tree_list().is_none()
                 {
@@ -384,35 +435,36 @@ impl Inventory {
                     (name, Some(target), false, None)
                 } else {
                     let namespace = match node.kind() {
-                        SyntaxKind::STRUCT
+                        SyntaxKind::MODULE
+                        | SyntaxKind::STRUCT
                         | SyntaxKind::ENUM
                         | SyntaxKind::UNION
                         | SyntaxKind::TRAIT
                         | SyntaxKind::TYPE_ALIAS => Namespace::Type,
-                        SyntaxKind::CONST | SyntaxKind::STATIC | SyntaxKind::VARIANT => {
-                            Namespace::Value
-                        }
+                        SyntaxKind::FN
+                        | SyntaxKind::CONST
+                        | SyntaxKind::STATIC
+                        | SyntaxKind::VARIANT => Namespace::Value,
                         _ => continue,
                     };
                     let Some(name) = node.children().find_map(ast::Name::cast) else {
                         continue;
                     };
+                    if let Some(m) = ast::Module::cast(node.clone())
+                        && m.item_list().is_some()
+                    {
+                        let child = if module.is_empty() {
+                            crate::resolve::ident(&name.to_string()).to_owned()
+                        } else {
+                            format!("{module}::{}", crate::resolve::ident(&name.to_string()))
+                        };
+                        self.modules.insert(child);
+                    }
                     (name.to_string(), None, false, Some(namespace))
                 };
-            let mut mods = node
-                .ancestors()
-                .filter_map(ast::Module::cast)
-                .filter_map(|m| m.name())
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>();
-            mods.reverse();
-            let module = std::iter::once(base.to_owned())
-                .chain(mods)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("::");
             let local = node
                 .ancestors()
+                .skip(1)
                 .find_map(ast::Fn::cast)
                 .and_then(|f| f.name())
                 .map(|n| n.to_string());
@@ -429,6 +481,318 @@ impl Inventory {
         }
     }
 }
+
+type StepKey = (usize, String, String, String, Option<Namespace>);
+
+struct Observer<'a> {
+    graph: &'a CallGraph,
+    steps: std::collections::HashMap<StepKey, Vec<(usize, String)>>,
+    entries: std::collections::HashSet<(usize, usize, Option<Namespace>)>,
+}
+
+fn dedup_scopes(scopes: &mut Vec<(usize, String)>) {
+    let mut seen = std::collections::HashSet::new();
+    scopes.retain(|s| seen.insert(s.clone()));
+}
+
+impl Observer<'_> {
+    fn entry_active(&self, owner: &str, e: &Entry) -> bool {
+        e.file_guards
+            .iter()
+            .all(|g| self.graph.world.enabled(owner, g))
+            && e.node
+                .ancestors()
+                .all(|n| self.graph.world.active(owner, &n))
+    }
+
+    fn external_root(&self, unit: usize, ext: &str) -> Vec<(usize, String)> {
+        let inv = &self.graph.inventory[unit];
+        if inv.aliases.iter().any(|a| a == ext) {
+            self.graph
+                .world
+                .requested
+                .borrow_mut()
+                .insert((inv.owner.clone(), ext.to_owned()));
+        }
+        inv.edges
+            .iter()
+            .filter(|(a, _)| a == ext)
+            .map(|(_, child)| (*child, String::new()))
+            .collect()
+    }
+
+    fn observe_exported_macros(&self, unit: usize, name: &str) {
+        let inv = &self.graph.inventory[unit];
+        for e in &inv.entries {
+            if e.exported
+                && (name == "*" || crate::resolve::ident(&e.name) == crate::resolve::ident(name))
+            {
+                let _ = self.entry_active(&inv.owner, e);
+            }
+        }
+    }
+
+    fn resolve_path(
+        &mut self,
+        unit: usize,
+        scope_mod: &str,
+        local_fn: Option<&str>,
+        raw: &str,
+        ns: Option<Namespace>,
+    ) -> Vec<(usize, String)> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        if let Some(tail) = raw.strip_prefix("::") {
+            let (ext, rest) = tail.split_once("::").unwrap_or((tail, ""));
+            let scopes = self.external_root(unit, ext);
+            if rest.is_empty() {
+                return if ns.is_none_or(|n| n == Namespace::Type) {
+                    scopes
+                } else {
+                    Vec::new()
+                };
+            }
+            return self.walk_segments(scopes, rest, ns);
+        }
+        if matches!(raw, "crate" | "$crate") {
+            return if ns.is_none_or(|n| n == Namespace::Type) {
+                vec![(unit, String::new())]
+            } else {
+                Vec::new()
+            };
+        }
+        if let Some(rest) = raw
+            .strip_prefix("crate::")
+            .or_else(|| raw.strip_prefix("$crate::"))
+        {
+            return self.walk_segments(vec![(unit, String::new())], rest, ns);
+        }
+        if raw == "self" {
+            return if ns.is_none_or(|n| n == Namespace::Type) {
+                vec![(unit, scope_mod.to_owned())]
+            } else {
+                Vec::new()
+            };
+        }
+        if raw == "super" {
+            let parent = scope_mod.rsplit_once("::").map_or("", |(p, _)| p);
+            return if ns.is_none_or(|n| n == Namespace::Type) {
+                vec![(unit, parent.to_owned())]
+            } else {
+                Vec::new()
+            };
+        }
+        if raw.starts_with("self::") || raw.starts_with("super::") {
+            let abs = crate::resolve::absolute(raw, scope_mod);
+            if abs.is_empty() {
+                return if ns.is_none_or(|n| n == Namespace::Type) {
+                    vec![(unit, String::new())]
+                } else {
+                    Vec::new()
+                };
+            }
+            return self.walk_segments(vec![(unit, String::new())], &abs, ns);
+        }
+        if let Some((head, rest)) = raw.split_once("::") {
+            let mut scopes = self.external_root(unit, head);
+            if let Some(f) = local_fn {
+                scopes.extend(self.step(unit, scope_mod, Some(f), head, Some(Namespace::Type)));
+            }
+            scopes.extend(self.step(unit, scope_mod, None, head, Some(Namespace::Type)));
+            if !scope_mod.is_empty() {
+                scopes.extend(self.step(unit, "", None, head, Some(Namespace::Type)));
+            }
+            dedup_scopes(&mut scopes);
+            return self.walk_segments(scopes, rest, ns);
+        }
+        let mut out = Vec::new();
+        if raw != "*" && ns.is_none_or(|n| n == Namespace::Type) {
+            out.extend(self.external_root(unit, raw));
+        }
+        if ns.is_none_or(|n| n == Namespace::Macro) {
+            self.observe_exported_macros(unit, raw);
+            if !scope_mod.is_empty() {
+                out.extend(self.step(unit, "", None, raw, Some(Namespace::Macro)));
+            }
+        }
+        if let Some(f) = local_fn {
+            out.extend(self.step(unit, scope_mod, Some(f), raw, ns));
+        }
+        out.extend(self.step(unit, scope_mod, None, raw, ns));
+        dedup_scopes(&mut out);
+        out
+    }
+
+    fn walk_segments(
+        &mut self,
+        mut scopes: Vec<(usize, String)>,
+        rest: &str,
+        final_ns: Option<Namespace>,
+    ) -> Vec<(usize, String)> {
+        let segs: Vec<&str> = rest.split("::").filter(|s| !s.is_empty()).collect();
+        let Some((&last, prefixes)) = segs.split_last() else {
+            return scopes;
+        };
+        for &seg in prefixes {
+            let mut next = Vec::new();
+            for (u, m) in scopes {
+                next.extend(self.step(u, &m, None, seg, Some(Namespace::Type)));
+            }
+            dedup_scopes(&mut next);
+            scopes = next;
+            if scopes.is_empty() {
+                return Vec::new();
+            }
+        }
+        let mut out = Vec::new();
+        for (u, m) in scopes {
+            if m.is_empty() && final_ns.is_none_or(|n| n == Namespace::Macro) {
+                self.observe_exported_macros(u, last);
+            }
+            out.extend(self.step(u, &m, None, last, final_ns));
+        }
+        dedup_scopes(&mut out);
+        out
+    }
+
+    fn step(
+        &mut self,
+        unit: usize,
+        scope_mod: &str,
+        local_fn: Option<&str>,
+        seg: &str,
+        ns: Option<Namespace>,
+    ) -> Vec<(usize, String)> {
+        let key = (
+            unit,
+            scope_mod.to_owned(),
+            local_fn.unwrap_or("").to_owned(),
+            seg.to_owned(),
+            ns,
+        );
+        if let Some(cached) = self.steps.get(&key) {
+            return cached.clone();
+        }
+        self.steps.insert(key.clone(), Vec::new());
+
+        let inv = &self.graph.inventory[unit];
+        let mut out = Vec::new();
+        let mut explicit_type = false;
+
+        let seg_id = crate::resolve::ident(seg);
+        if local_fn.is_none() && seg != "*" && ns.is_none_or(|n| n == Namespace::Type) {
+            let child = if scope_mod.is_empty() {
+                seg_id.to_owned()
+            } else {
+                format!("{scope_mod}::{seg_id}")
+            };
+            if inv.modules.contains(&child) {
+                let mut any_mod_decl = false;
+                let mut active_mod_decl = false;
+                for e in &inv.entries {
+                    if e.module == scope_mod
+                        && e.local.is_none()
+                        && e.import.is_none()
+                        && crate::resolve::ident(&e.name) == seg_id
+                        && e.node.kind() == ra_ap_syntax::SyntaxKind::MODULE
+                    {
+                        any_mod_decl = true;
+                        if self.entry_active(&inv.owner, e) {
+                            active_mod_decl = true;
+                        }
+                    }
+                }
+                if !any_mod_decl || active_mod_decl {
+                    explicit_type = true;
+                    out.push((unit, child));
+                }
+            }
+        }
+
+        for e in &inv.entries {
+            if e.module != scope_mod || e.local.as_deref() != local_fn || e.import.is_some() {
+                continue;
+            }
+            if seg != "*" && crate::resolve::ident(&e.name) != seg_id {
+                continue;
+            }
+            if ns.is_some() && e.namespace != ns {
+                continue;
+            }
+            if self.entry_active(&inv.owner, e) && e.namespace == Some(Namespace::Type) {
+                explicit_type = true;
+            }
+        }
+
+        let use_indices: Vec<usize> = inv
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                (e.module == scope_mod && e.local.as_deref() == local_fn && e.import.is_some())
+                    .then_some(idx)
+            })
+            .collect();
+
+        for idx in use_indices {
+            let e = &self.graph.inventory[unit].entries[idx];
+            let owner = &self.graph.inventory[unit].owner;
+            if let Some(en) = e.namespace
+                && let Some(n) = ns
+                && en != n
+            {
+                continue;
+            }
+            let Some(target) = e.import.clone() else {
+                continue;
+            };
+            if e.name == "*" {
+                if ns == Some(Namespace::Type) && explicit_type && seg != "*" {
+                    continue;
+                }
+                if !self.entry_active(owner, e) {
+                    continue;
+                }
+                let target_mods = if self.entries.insert((unit, idx, Some(Namespace::Type))) {
+                    let mods = self.resolve_path(
+                        unit,
+                        scope_mod,
+                        local_fn,
+                        &target,
+                        Some(Namespace::Type),
+                    );
+                    self.entries.remove(&(unit, idx, Some(Namespace::Type)));
+                    mods
+                } else {
+                    Vec::new()
+                };
+                for (tu, tm) in target_mods {
+                    if tm.is_empty() && ns.is_none_or(|n| n == Namespace::Macro) {
+                        self.observe_exported_macros(tu, seg);
+                    }
+                    out.extend(self.step(tu, &tm, None, seg, ns));
+                }
+            } else if seg != "*" && crate::resolve::ident(&e.name) == seg_id {
+                if ns == Some(Namespace::Type) && explicit_type {
+                    continue;
+                }
+                if !self.entry_active(owner, e) || !self.entries.insert((unit, idx, ns)) {
+                    continue;
+                }
+                let mods = self.resolve_path(unit, scope_mod, local_fn, &target, ns);
+                self.entries.remove(&(unit, idx, ns));
+                out.extend(mods);
+            }
+        }
+
+        dedup_scopes(&mut out);
+        self.steps.insert(key, out.clone());
+        out
+    }
+}
+
 impl CallGraph {
     pub(crate) fn excludes_globs(
         &self,
@@ -441,6 +805,14 @@ impl CallGraph {
             return false;
         }
         self.observe(0, name, origin, Some(namespace));
+        for u in globs {
+            self.observe(
+                0,
+                &crate::symbol::import_target(u),
+                origin,
+                Some(Namespace::Type),
+            );
+        }
         let symbol = Name::new_root(name);
         let scope = self
             .scope
@@ -449,112 +821,67 @@ impl CallGraph {
         let db = &self.scope.db;
         let resolver = resolver_for_scope(db, self.scope.owner, scope);
         globs.iter().all(|u| {
-            let Ok(path) = crate::fragment::path(&crate::symbol::import_target(u), origin.edition)
+            let target = crate::symbol::import_target(u);
+            let Ok(path) = crate::fragment::file(&format!("use {target};"), origin.edition)
+                .and_then(|root| crate::fragment::one::<ast::UseTree>(&root))
+                .and_then(|tree| tree.path().ok_or_else(|| "missing import path".into()))
             else {
                 return false;
             };
             ModPath::from_src(db, path, &mut |_| span::SyntaxContext::root(origin.edition))
-                .is_some_and(|p| {
-                    let Some(TypeNs::ModuleId(module)) = resolver.resolve_path_in_type_ns_fully(
-                        db,
-                        &Path::from_known_path_with_no_generic(p),
-                    ) else {
-                        return false;
-                    };
-                    let member = module.def_map(db)[module].scope.get(&symbol);
-                    match namespace {
-                        Namespace::Macro => member.macros.is_none(),
-                        Namespace::Type => member.types.is_none(),
-                        Namespace::Value => member.values.is_none(),
-                    }
-                })
+                .is_some_and(
+                    |p| match resolver.resolve_module_path_in_items(db, &p).take_types() {
+                        Some(ModuleDefId::ModuleId(module)) => {
+                            let member = module.def_map(db)[module].scope.get(&symbol);
+                            match namespace {
+                                Namespace::Macro => member.macros.is_none(),
+                                Namespace::Type => member.types.is_none(),
+                                Namespace::Value => member.values.is_none(),
+                            }
+                        }
+                        Some(ModuleDefId::AdtId(AdtId::EnumId(e))) => match namespace {
+                            Namespace::Macro => true,
+                            Namespace::Type | Namespace::Value => {
+                                e.enum_variants(db).variant(&symbol).is_none()
+                            }
+                        },
+                        _ => false,
+                    },
+                )
         })
     }
 
     fn observe(&self, from: usize, raw: &str, origin: &Location, namespace: Option<Namespace>) {
         use ast::HasName;
-        let function = origin
+        let scope_mod = crate::resolve::module_path(origin);
+        let local_fn = origin
             .ancestors()
             .into_iter()
             .find_map(ast::Fn::cast)
             .and_then(|f| f.name())
             .map(|n| n.to_string());
-        let mut work = vec![(from, raw.to_owned())];
-        if !raw.starts_with('$') && !raw.starts_with("::") {
-            work.push((
-                from,
-                format!(
-                    "crate::{}",
-                    crate::resolve::absolute(raw, &crate::resolve::module_path(origin))
-                ),
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        while let Some((i, path)) = work.pop() {
-            if !seen.insert((i, path.clone())) {
-                continue;
+        let mut obs = Observer {
+            graph: self,
+            steps: std::collections::HashMap::new(),
+            entries: std::collections::HashSet::new(),
+        };
+        if raw == "*" {
+            if let Some(f) = local_fn.as_deref() {
+                obs.step(from, &scope_mod, Some(f), "*", namespace);
             }
-            let inventory = &self.inventory[i];
-            let path = path.trim_start_matches("::");
-            let rooted = path.starts_with("crate::") || path.starts_with("$crate::");
-            let path = path
-                .strip_prefix("crate::")
-                .or_else(|| path.strip_prefix("$crate::"))
-                .unwrap_or(path);
-            let (head, rest) = path.split_once("::").unwrap_or((path, ""));
-            if !rooted && inventory.aliases.iter().any(|a| a == head) {
-                self.world
-                    .requested
-                    .borrow_mut()
-                    .insert((inventory.owner.clone(), head.into()));
+            let mut cur = scope_mod.as_str();
+            loop {
+                obs.step(from, cur, None, "*", namespace);
+                let Some((parent, _)) = cur.rsplit_once("::") else {
+                    if !cur.is_empty() {
+                        obs.step(from, "", None, "*", namespace);
+                    }
+                    break;
+                };
+                cur = parent;
             }
-            if !rooted
-                && let Some((_, child)) = inventory.edges.iter().find(|(a, _)| a == head)
-                && !rest.is_empty()
-            {
-                work.push((*child, rest.into()));
-            }
-            let (module, member) = path.rsplit_once("::").unwrap_or(("", path));
-            for e in &inventory.entries {
-                if e.namespace.is_some() && e.namespace != namespace {
-                    continue;
-                }
-                let export = module.is_empty() && e.exported && e.name == member;
-                if !export && e.local.is_some() && (i != from || e.local != function) {
-                    continue;
-                }
-                let matched = e.module == module && (e.name == member || e.name == "*");
-                let prefix = e.module.is_empty() && !rest.is_empty() && e.name == head;
-                if !export && !matched && !prefix {
-                    continue;
-                }
-                if !e
-                    .file_guards
-                    .iter()
-                    .all(|g| self.world.enabled(&inventory.owner, g))
-                    || !e
-                        .node
-                        .ancestors()
-                        .all(|n| self.world.active(&inventory.owner, &n))
-                {
-                    continue;
-                }
-                if let Some(target) = &e.import {
-                    let target = if target.starts_with("self::") || target.starts_with("super::") {
-                        format!("crate::{}", crate::resolve::absolute(target, &e.module))
-                    } else {
-                        target.clone()
-                    };
-                    let next = if e.name == "*" {
-                        format!("{target}::{member}")
-                    } else if prefix {
-                        format!("{target}::{rest}")
-                    } else {
-                        target
-                    };
-                    work.push((i, next));
-                }
-            }
+        } else {
+            obs.resolve_path(from, &scope_mod, local_fn.as_deref(), raw, namespace);
         }
     }
 }

@@ -30,7 +30,6 @@ pub(crate) struct Import {
 }
 
 impl Binding {
-    #[cfg(feature = "expand")]
     pub fn unresolved_glob(&self) -> Option<ast::UseTree> {
         self.unresolved.as_ref()?;
         self.imports
@@ -777,6 +776,7 @@ fn lookup_inner(
                     .parent()
                     .is_some_and(|parent| parent.kind() == SyntaxKind::ASSOC_ITEM_LIST)
                 && name(&location.node).as_deref().map(resolve::ident) == Some(resolve::ident(text))
+                && belongs(&location.node, namespace)
                 && context.available(&location.node)
         }) {
             let rules = ast::MacroRules::cast(location.node.clone());
@@ -796,7 +796,7 @@ fn lookup_inner(
                     })
             {
                 declared = true;
-                if (rules.is_none() || at_root) && belongs(&location.node, namespace) {
+                if rules.is_none() || at_root {
                     result.push(Binding::from(location.clone()));
                 }
             }
@@ -841,12 +841,25 @@ fn lookup_inner(
                 } else if resolve::ident(&alias) == resolve::ident(text)
                     && context.available(leaf.syntax())
                 {
-                    declared = true;
-                    result.extend(
-                        lookup(definitions, &location, &target, namespace, visited)
-                            .into_iter()
-                            .map(|b| b.imported(&location, text)),
-                    );
+                    let defined_in_ns = namespace.is_some()
+                        && result
+                            .iter()
+                            .any(|b| b.unresolved.is_none() && b.imports.is_empty());
+                    if !defined_in_ns {
+                        let imported: Vec<_> =
+                            lookup(definitions, &location, &target, namespace, visited)
+                                .into_iter()
+                                .map(|b| b.imported(&location, text))
+                                .collect();
+                        if namespace.is_none()
+                            || imported
+                                .iter()
+                                .any(|b| b.unresolved.is_none() || b.unresolved_glob().is_none())
+                        {
+                            declared = true;
+                            result.extend(imported);
+                        }
+                    }
                 }
             }
         }
