@@ -1,6 +1,6 @@
 [package]
 name = "override-patches"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 
@@ -20,10 +20,10 @@ build = []
 cargo-config2 = "0.1.45"
 cargo_metadata = "0.23.1"
 flate2 = "1.1.11"
-ra_ap_hir_def = "=0.0.363"
-ra_ap_syntax = "=0.0.363"
+ra_ap_hir_def = "=0.0.369"
+ra_ap_syntax = "=0.0.369"
 serde_json = "1.0.154"
 tar = { version = "0.4.46", default-features = false }
-toml = { version = "1.2.1", features = ["preserve_order"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
 unicode-ident = "1.0.27"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
