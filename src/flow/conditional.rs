@@ -235,22 +235,12 @@ impl Contract {
                         common.names.0.extend(names)
                     }
                 }
-                for call in &a.macros.calls {
-                    for (_, _, _, root) in a.macros.trees(call.views.clone()) {
-                        common.names.collect(root);
-                    }
-                }
             }
         }
         Ok(common)
     }
 
-    fn writes(
-        &self,
-        source: &crate::Source,
-        signature: &ast::Fn,
-        cases: &[&Analysis],
-    ) -> Result<Vec<(TextRange, String)>> {
+    fn writes(&self, cases: &[&Analysis]) -> Result<Vec<(TextRange, String)>> {
         let mut direct = Vec::<Edit>::new();
         let encoded = cases
             .iter()
@@ -286,8 +276,7 @@ impl Contract {
                 }
             }
         }
-        let mut writes =
-            super::invocation::calls(source, signature, self, cases, &encoded, &mut direct)?;
+        let mut writes = super::invocation::calls(self.root(), cases, &encoded, &mut direct)?;
         writes.extend(direct.into_iter().map(|e| (e.token.text_range(), e.text())));
         Ok(writes)
     }
@@ -342,7 +331,7 @@ impl Selected<'_> {
                 &[&a],
                 library.as_ref(),
             )?;
-            let writes = common.writes(self.source, &signature, &[&a])?;
+            let writes = common.writes(&[&a])?;
             return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
         }
         let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
@@ -354,7 +343,7 @@ impl Selected<'_> {
             &analyses,
             library.as_ref(),
         )?;
-        let writes = common.writes(self.source, &signature, &analyses)?;
+        let writes = common.writes(&analyses)?;
         let mut output = None;
         for (facts, a) in cases {
             for (_, s) in Case::each(&[facts], |case| {

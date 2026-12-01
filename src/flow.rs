@@ -10,7 +10,6 @@ use crate::{
     Result, Selected, Source, expand::Macros, fragment, resolve, source::Location, symbol,
 };
 
-mod capture;
 mod conditional;
 mod imports;
 mod library;
@@ -388,24 +387,8 @@ impl Exits {
         }
         let outer = ancestors.len() - inside;
 
-        if self.track_exits
-            && kind == SyntaxKind::AWAIT_EXPR
-            && view != 0
-            && ancestors
-                .iter()
-                .rev()
-                .find(|(_, n)| {
-                    ast::Fn::can_cast(n.kind())
-                        || ast::ClosureExpr::can_cast(n.kind())
-                        || ast::BlockExpr::cast(n.clone())
-                            .is_some_and(|b| b.async_token().is_some())
-                })
-                .is_some_and(|(v, _)| *v == 0)
-        {
-            self.macros.crossing(view, node);
-        }
         if self.track_exits && matches!(kind, SyntaxKind::RETURN_EXPR | SyntaxKind::TRY_EXPR) {
-            let (index, (target_view, target)) = ancestors
+            let (index, (_, target)) = ancestors
                 .iter()
                 .enumerate()
                 .rev()
@@ -419,9 +402,6 @@ impl Exits {
                 })
                 .ok_or("exit has no enclosing return context")?;
 
-            if view != 0 && *target_view == 0 && (kind == SyntaxKind::TRY_EXPR || index >= outer) {
-                self.macros.crossing(view, node);
-            }
             if index < outer {
                 let target = site.at(target.clone());
                 if kind == SyntaxKind::TRY_EXPR {
@@ -444,7 +424,7 @@ impl Exits {
                 .children()
                 .find_map(ast::Lifetime::cast)
                 .map(|label| label.to_string());
-            let (index, (target_view, target)) = ancestors
+            let (index, (_, target)) = ancestors
                 .iter()
                 .enumerate()
                 .rev()
@@ -470,9 +450,6 @@ impl Exits {
                 })
                 .ok_or("loop exit has no enclosing destination")?;
 
-            if view != 0 && *target_view == 0 {
-                self.macros.crossing(view, node);
-            }
             if index < outer {
                 let action = if kind == SyntaxKind::BREAK_EXPR {
                     Action::Break(label)
@@ -697,7 +674,7 @@ impl Analysis {
         }
         let Exits {
             mut macros,
-            jumps,
+            mut jumps,
             tries,
             mut imports,
             definitions,
@@ -737,6 +714,17 @@ impl Analysis {
             && (!tail || options.control_flow && !jumps.is_empty())
         {
             return Err("? leaves the selected region; enable propagate".into());
+        }
+        if let (Some(container), [target], Some(graph)) =
+            (&container, tries.as_slice(), macros.graph())
+        {
+            jumps.retain(|j| {
+                !(j.view != 0
+                    && matches!(j.action, Action::Return)
+                    && target.same(&j.target)
+                    && j.operand()
+                        .is_some_and(|e| graph.scope().residual(&macros, j.view, &e, container)))
+            });
         }
         if !options.control_flow
             && let Some(jump) = jumps

@@ -88,9 +88,7 @@ pub(crate) struct Invocation {
 
 #[derive(Default)]
 pub(crate) struct Macros {
-    pub captures: Vec<(TextRange, String)>,
     pub calls: Vec<Invocation>,
-    pub crossings: Vec<(usize, SyntaxNode)>,
     graph: Option<scope::CallGraph>,
     db: salsa::DatabaseImpl,
     definitions: Vec<Location>,
@@ -164,19 +162,6 @@ impl Macros {
             views: start..self.views.len() + 1,
         });
     }
-    pub fn crossing(&mut self, view: usize, node: &SyntaxNode) {
-        self.crossings.push((view, node.clone()));
-    }
-    pub fn trees(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> impl Iterator<Item = (usize, usize, &Location, &SyntaxNode)> {
-        range.map(|i| {
-            let v = &self.views[i - 1];
-            (i, v.parent, &v.site, &v.expansion.root)
-        })
-    }
-
     pub fn graph(&self) -> Option<&CallGraph> {
         self.graph.as_ref()
     }
@@ -228,10 +213,7 @@ impl Macros {
         let mut names = HashSet::new();
         if let Some(graph) = graph {
             graph.binding_names(at, &mut names);
-            graph.scope.names_at(
-                std::iter::once(range).chain(self.calls.iter().map(|c| c.site.range())),
-                &mut names,
-            );
+            graph.scope.names_at(std::iter::once(range), &mut names);
         }
         names
     }
@@ -344,6 +326,54 @@ impl Macros {
         Some(range)
     }
 
+    pub fn exit_origin(&self, mut view: usize, node: &SyntaxNode) -> String {
+        let keyword = node
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| {
+                matches!(
+                    t.kind(),
+                    ra_ap_syntax::T![return] | ra_ap_syntax::T![break] | ra_ap_syntax::T![continue]
+                )
+            });
+        let mut range = keyword
+            .as_ref()
+            .map_or_else(|| node.text_range(), |t| t.text_range());
+        let name = keyword.as_ref().map_or("exit", |t| t.text());
+        while let Some(i) = view.checked_sub(1) {
+            let v = &self.views[i];
+            let def = ast::Macro::cast(v.definition.node.clone())
+                .and_then(|m| m.name())
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            let span = span_at(&v.expansion.map, range.start());
+            if let Some(span) = span {
+                if span.anchor.file_id.file_id().index() == DEFINITION {
+                    return format!(
+                        "`{name}` in `{def}!` at {:?}",
+                        span.range + v.definition.offset()
+                    );
+                }
+                if span.anchor.file_id.file_id().index() == INPUT {
+                    range = span.range;
+                    if v.parent == 0 {
+                        return format!(
+                            "`{name}` in the argument at {range:?}, `{def}!` defined at {:?}",
+                            v.definition.range()
+                        );
+                    }
+                    view = v.parent;
+                    continue;
+                }
+            }
+            return format!(
+                "`{name}` expanded by `{def}!` defined at {:?}",
+                v.definition.range()
+            );
+        }
+        format!("`{name}` at {range:?}")
+    }
+
     pub fn bound<'s>(
         &self,
         source: &'s Source,
@@ -423,7 +453,7 @@ impl Macros {
                     .iter()
                     .map(Binding::unresolved_glob)
                     .collect::<Option<Vec<_>>>()
-                    .is_some_and(|globs| g.excludes_globs(site, name, Namespace::Macro, &globs))
+                    .is_some_and(|globs| g.excludes_macro_globs(site, name, &globs))
             })
     }
 
@@ -572,9 +602,6 @@ impl Macros {
                     .flatten()
             });
             builtin::captures(&format, |name| {
-                if let Some(range) = input_range {
-                    self.captures.push((range, name.into()));
-                }
                 let Some(imports) = imports.as_deref_mut() else {
                     return Ok(());
                 };

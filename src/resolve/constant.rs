@@ -107,61 +107,6 @@ impl Argument {
         }
     }
 
-    pub(super) fn parameter(&self, defs: &[Location]) -> Option<Location> {
-        let parts = self.parts(defs);
-        let [Part::Path(_, _, b)] = parts.as_slice() else {
-            return None;
-        };
-        (b.unresolved.is_none() && ast::ConstParam::can_cast(b.declaration.node.kind()))
-            .then(|| b.declaration.clone())
-    }
-
-    pub(super) fn same(&self, defs: &[Location], other: &Self) -> bool {
-        fn literal(part: &Part) -> Option<SyntaxToken> {
-            match part {
-                Part::Token(t) => Some(t.clone()),
-                Part::Path(_, _, b) if b.unresolved.is_none() => {
-                    let ast::Expr::Literal(l) =
-                        ast::Const::cast(b.declaration.node.clone())?.body()?
-                    else {
-                        return None;
-                    };
-                    Some(l.token())
-                }
-                _ => None,
-            }
-        }
-        use ra_ap_syntax::ast::AstToken;
-        let significant = |arg: &Self| {
-            let mut parts = arg.parts(defs);
-            parts.retain(|p| !matches!(p, Part::Token(t) if t.kind().is_trivia()));
-            parts
-        };
-        let left = significant(self);
-        let right = significant(other);
-        if let ([a], [b]) = (left.as_slice(), right.as_slice())
-            && let Some((a, b)) = literal(a).zip(literal(b))
-        {
-            if let Some((a, b)) = ast::IntNumber::cast(a.clone())
-                .and_then(|n| n.value().ok())
-                .zip(ast::IntNumber::cast(b.clone()).and_then(|n| n.value().ok()))
-            {
-                return a == b;
-            }
-            return a.text() == b.text();
-        }
-        left.len() == right.len()
-            && left.iter().zip(&right).all(|(a, b)| match (a, b) {
-                (Part::Path(_, _, a), Part::Path(_, _, b)) => a.same_target(b),
-                (Part::Opaque(a, at), Part::Opaque(b, bt)) => {
-                    a == b && at == bt && std::rc::Rc::ptr_eq(&self.env, &other.env)
-                }
-                (Part::Argument(a), Part::Argument(b)) => a.same(defs, b),
-                (Part::Token(a), Part::Token(b)) => a.text() == b.text(),
-                _ => false,
-            })
-    }
-
     pub(super) fn render_expr(
         &self,
         defs: &[Location],

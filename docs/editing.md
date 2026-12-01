@@ -310,6 +310,8 @@ source
 
 `control_flow()` carries `return`, `break` and `continue` jumps that leave the selection through `core::ops::ControlFlow` (generating an exit enum such as `ParseItemExit` when multiple exit kinds are present) and replays them at the call site. `propagate()` wraps the helper's result in the enclosing `Result`, `Option` or `ControlFlow` container and appends `?` to the call; combining both produces a return type such as `Result<ControlFlow<Exit, Output>, Error>`.
 
+A macro's `return Err(e)` can use the helper's error channel when `?` on the generated call returns the same error from the enclosing function.
+
 The helper signature describes the normal return. If an exit can borrow either of two inputs, their parameters can share a lifetime, or the signature can name a result lifetime with bounds such as `where 'a: 'r, 'b: 'r`.
 
 Standard library macros are built in, [prepared sources](patches.md#editing-across-files) resolve macros across Cargo dependencies, and standalone `Source` instances can register macro crates with `source.add_dependency("telemetry", library)?`.

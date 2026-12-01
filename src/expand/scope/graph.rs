@@ -300,12 +300,18 @@ impl CallGraph {
                 if let Some(p) = f.param_list() {
                     self.observe_paths(at, p.syntax());
                 }
+                for n in f.syntax().children().filter(|n| {
+                    ast::WhereClause::can_cast(n.kind())
+                        || ast::GenericParamList::can_cast(n.kind())
+                }) {
+                    self.observe_paths(at, &n);
+                }
                 break;
             }
         }
     }
 
-    fn definition(
+    pub(crate) fn definition(
         &self,
         sema: &hir::Semantics<'_, Db>,
         def: hir::ModuleDef,
@@ -912,6 +918,7 @@ struct Inventory {
     edges: Vec<(String, usize)>,
     modules: std::collections::HashSet<String>,
     entries: Vec<Entry>,
+    roots: Vec<(String, SyntaxNode, Vec<crate::condition::Predicate>)>,
 }
 struct Entry {
     module: String,
@@ -939,6 +946,7 @@ impl Inventory {
             edges: unit.deps.clone(),
             modules,
             entries: Vec::new(),
+            roots: Vec::new(),
         };
         if !matches!(unit.world.as_str(), "core" | "alloc" | "std") {
             for file in &unit.files {
@@ -950,6 +958,8 @@ impl Inventory {
     fn collect(&mut self, base: &str, guards: &[crate::condition::Predicate], root: SyntaxNode) {
         use ast::{HasAttrs, HasName};
         use ra_ap_syntax::SyntaxKind;
+        self.roots
+            .push((base.to_owned(), root.clone(), guards.to_vec()));
         for node in root.descendants() {
             if !matches!(
                 node.kind(),
@@ -1100,7 +1110,15 @@ fn dedup_scopes(scopes: &mut Vec<(usize, String)>) {
     scopes.retain(|s| seen.insert(s.clone()));
 }
 
-impl Observer<'_> {
+impl<'a> Observer<'a> {
+    fn new(graph: &'a CallGraph) -> Self {
+        Self {
+            graph,
+            steps: Default::default(),
+            entries: Default::default(),
+        }
+    }
+
     fn entry_active(&self, owner: &str, e: &Entry) -> bool {
         e.file_guards
             .iter()
@@ -1425,60 +1443,37 @@ impl Observer<'_> {
 }
 
 impl CallGraph {
-    pub(crate) fn excludes_globs(
+    pub(crate) fn excludes_macro_globs(
         &self,
-        origin: &Location,
+        at: &Location,
         name: &str,
-        namespace: Namespace,
         globs: &[ast::UseTree],
     ) -> bool {
-        if globs.is_empty() || !origin.krate.is_empty() {
-            return false;
-        }
-        self.observe(0, name, origin, Some(namespace));
-        for u in globs {
-            self.observe(
-                0,
-                &crate::symbol::import_target(u),
-                origin,
-                Some(Namespace::Type),
-            );
-        }
-        let symbol = Name::new_root(name);
-        let scope = self
-            .scope
-            .context(origin.range(), &symbol)
-            .and_then(|(scope, _)| scope);
-        let db: &Db = &self.scope.db;
-        let resolver = resolver_for_scope(db, self.scope.owner?, scope);
-        globs.iter().all(|u| {
-            let target = crate::symbol::import_target(u);
-            let Ok(path) = crate::fragment::file(&format!("use {target};"), origin.edition)
-                .and_then(|root| crate::fragment::one::<ast::UseTree>(&root))
-                .and_then(|tree| tree.path().ok_or_else(|| "missing import path".into()))
-            else {
-                return false;
-            };
-            ModPath::from_src(db, path, &mut |_| span::SyntaxContext::root(origin.edition))
-                .is_some_and(
-                    |p| match resolver.resolve_module_path_in_items(db, &p).take_types() {
-                        Some(ModuleDefId::ModuleId(module)) => {
-                            let member = module.def_map(db)[module].scope.get(&symbol);
-                            match namespace {
-                                Namespace::Macro => member.macros.is_none(),
-                                Namespace::Type => member.types.is_none(),
-                                Namespace::Value => member.values.is_none(),
-                            }
-                        }
-                        Some(ModuleDefId::AdtId(AdtId::EnumId(e))) => match namespace {
-                            Namespace::Macro => true,
-                            Namespace::Type | Namespace::Value => {
-                                e.enum_variants(db).variant(&symbol).is_none()
-                            }
-                        },
-                        _ => false,
-                    },
-                )
+        self.scope.owner.is_some_and(|owner| {
+            let db: &Db = &self.scope.db;
+            let name_id = Name::new_root(crate::resolve::ident(name));
+            let scope = self
+                .scope
+                .context(self.scope.positions.model(at.range()), &name_id)
+                .and_then(|(s, _)| s);
+            let resolver = resolver_for_scope(db, owner, scope);
+            globs.iter().all(|u| {
+                let target = crate::symbol::import_target(u);
+                self.observe(0, &format!("{target}::{name}"), at, Some(Namespace::Macro));
+                let Some(p) = import_path(db, &target, at.edition) else {
+                    return false;
+                };
+                match resolver.resolve_module_path_in_items(db, &p).take_types() {
+                    Some(ModuleDefId::ModuleId(m)) => m.def_map(db)[m]
+                        .scope
+                        .get(&name_id)
+                        .filter_visibility(|v| resolver.is_visible(db, v))
+                        .macros
+                        .is_none(),
+                    Some(ModuleDefId::AdtId(AdtId::EnumId(_))) => true,
+                    _ => false,
+                }
+            })
         })
     }
 
@@ -1491,11 +1486,7 @@ impl CallGraph {
             .find_map(ast::Fn::cast)
             .and_then(|f| f.name())
             .map(|n| n.to_string());
-        let mut obs = Observer {
-            graph: self,
-            steps: std::collections::HashMap::new(),
-            entries: std::collections::HashSet::new(),
-        };
+        let mut obs = Observer::new(self);
         if raw == "*" {
             if let Some(f) = local_fn.as_deref() {
                 obs.step(from, &scope_mod, Some(f), "*", namespace);
@@ -1515,4 +1506,10 @@ impl CallGraph {
             obs.resolve_path(from, &scope_mod, local_fn.as_deref(), raw, namespace);
         }
     }
+}
+
+fn import_path(db: &Db, text: &str, edition: ra_ap_syntax::Edition) -> Option<ModPath> {
+    let root = crate::fragment::file(&format!("use {text};"), edition).ok()?;
+    let path = crate::fragment::one::<ast::UseTree>(&root).ok()?.path()?;
+    ModPath::from_src(db, path, &mut |_| span::SyntaxContext::root(edition))
 }

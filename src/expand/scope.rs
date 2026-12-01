@@ -37,7 +37,7 @@ pub(super) use graph::{File, Unit};
 
 #[salsa::db]
 #[derive(Clone, Default)]
-struct Db {
+pub(crate) struct Db {
     storage: salsa::Storage<Self>,
     files: Arc<Files>,
     crates: Arc<CratesMap>,
@@ -155,6 +155,29 @@ fn in_source<N: AstNode>(
         });
     let first = nodes.next()?;
     nodes.next().is_none().then_some(first)
+}
+
+fn corresponding<N: AstNode>(from: &SyntaxNode, to: &SyntaxNode, range: TextRange) -> Option<N> {
+    let tokens = |root: &SyntaxNode| {
+        root.descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia())
+    };
+    let mut dest = tokens(to);
+    let mut mapped = None::<TextRange>;
+    for a in tokens(from) {
+        let b = dest.next()?;
+        if a.kind() != b.kind() || a.text() != b.text() {
+            return None;
+        }
+        if range.contains_range(a.text_range()) {
+            mapped = Some(mapped.map_or(b.text_range(), |r| r.cover(b.text_range())));
+        }
+    }
+    if dest.next().is_some() {
+        return None;
+    }
+    at_range(to, mapped?)
 }
 
 fn target_type<'db>(
@@ -356,6 +379,42 @@ impl Scope {
         })
     }
 
+    pub(crate) fn in_view<N: AstNode, T>(
+        &self,
+        macros: &super::Macros,
+        view: usize,
+        node: &N,
+        query: impl FnOnce(&hir::Semantics<'_, Db>, N) -> Option<T>,
+    ) -> Option<T> {
+        let db: &Db = &self.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let mut root = sema.parse_or_expand(self.file);
+            let mut from = None;
+            let chain = std::iter::successors(view.checked_sub(1), |i| {
+                macros.views[*i].parent.checked_sub(1)
+            })
+            .collect::<Vec<_>>();
+            for index in chain.into_iter().rev() {
+                let v = &macros.views[index];
+                let range = v.site.node.text_range();
+                let call = if let Some(from) = from {
+                    corresponding(from, &root, range)?
+                } else {
+                    at_range(&root, self.positions.model(v.site.range()))?
+                };
+                root = sema.expand_macro_call(&call)?.value;
+                from = Some(&v.expansion.root);
+            }
+            let actual = if let Some(from) = from {
+                corresponding(from, &root, node.syntax().text_range())?
+            } else {
+                at_range(&root, self.positions.model(node.syntax().text_range()))?
+            };
+            query(&sema, actual)
+        })
+    }
+
     pub fn exit_type(
         &self,
         target: &Location,
@@ -468,6 +527,63 @@ impl Scope {
                 None
             }
         })
+    }
+
+    pub(crate) fn residual(
+        &self,
+        macros: &super::Macros,
+        view: usize,
+        expr: &ast::Expr,
+        container: &crate::flow::Container,
+    ) -> bool {
+        use ast::HasGenericArgs;
+        use hir_def::HasModule;
+        self.in_view(macros, view, expr, |sema, mut e| {
+            loop {
+                e = match e {
+                    ast::Expr::ParenExpr(p) => p.expr()?,
+                    ast::Expr::BlockExpr(b) if b.modifier().is_none() => {
+                        b.stmt_list()?.tail_expr()?
+                    }
+                    _ => break,
+                }
+            }
+            let p = match e {
+                ast::Expr::CallExpr(c) => match c.expr()? {
+                    ast::Expr::PathExpr(p) => p.path()?,
+                    _ => return None,
+                },
+                ast::Expr::PathExpr(p) => p.path()?,
+                _ => return None,
+            };
+            if p.segments()
+                .any(|s| s.generic_arg_list().is_some() || s.type_anchor().is_some())
+            {
+                return Some(false);
+            }
+            if let Some(q) = p.qualifier()
+                && !matches!(
+                    sema.resolve_path(&q),
+                    Some(hir::PathResolution::Def(
+                        hir::ModuleDef::Module(_) | hir::ModuleDef::Adt(_)
+                    ))
+                )
+            {
+                return Some(false);
+            }
+            let hir::PathResolution::Def(hir::ModuleDef::EnumVariant(v)) = sema.resolve_path(&p)?
+            else {
+                return Some(false);
+            };
+            let db = sema.db;
+            let lang = hir_def::lang_item::lang_items(db, self.owner?.module(db).krate(db));
+            let residual = match container {
+                crate::flow::Container::Result(_) => lang.ResultErr,
+                crate::flow::Container::Option => lang.OptionNone,
+                crate::flow::Container::ControlFlow(_) => lang.ControlFlowBreak,
+            };
+            Some(residual.map(hir::EnumVariant::from) == Some(v))
+        }) == Some(true)
     }
 
     fn in_file(
@@ -619,45 +735,6 @@ impl Scope {
                 .original_file_range_with_macro_call_input(db);
             (origin.file_id == file && origin.range == call.syntax().text_range()).then_some(*id)
         })
-    }
-
-    pub fn binding_user(&self, call: TextRange, name: &str) -> Option<TextRange> {
-        let call = self.positions.model(call);
-        let db: &Db = &self.db;
-        let (body, map) = Body::with_source_map(db, self.owner?);
-        let scopes = ExprScopes::of(db, self.owner?);
-        let name = Name::new_root(crate::resolve::ident(name));
-        self.expressions
-            .iter()
-            .find_map(|&(range, id)| {
-                if call.contains_range(range) {
-                    return None;
-                }
-                let Expr::Path(p) = &body[id] else {
-                    return None;
-                };
-                if p.mod_path()?.segments() != std::slice::from_ref(&name) {
-                    return None;
-                }
-                let resolver = resolver_for_scope(db, self.owner?, scopes.scope_for(id));
-                let ResolveValueResult::ValueNs(ValueNs::LocalBinding(b)) =
-                    resolver.resolve_path_in_value_ns(db, p, body.expr_path_hygiene(id))?
-                else {
-                    return None;
-                };
-                map.patterns_for_binding(b)
-                    .iter()
-                    .filter_map(|&id| map.pat_syntax(id).ok())
-                    .any(|p| {
-                        let n = p.value.to_node(&p.file_id.parse_or_expand(db));
-                        let r = InFile::new(p.file_id, n.syntax())
-                            .original_file_range_with_macro_call_input(db);
-                        r.file_id == self.file.original_file_respecting_includes(db)
-                            && call.contains_range(r.range)
-                    })
-                    .then_some(range)
-            })
-            .and_then(|r| self.positions.source(r))
     }
 
     pub fn names_at(

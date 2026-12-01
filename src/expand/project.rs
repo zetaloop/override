@@ -1,5 +1,5 @@
 use ra_ap_syntax::{
-    AstNode, Edition, SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTreeBuilder, TextRange, TextSize,
+    AstNode, Edition, SyntaxKind, SyntaxNode, SyntaxTreeBuilder, TextRange, TextSize,
 };
 use span::{EditionedFileId, FileId, Span};
 use syntax_bridge::{DocCommentDesugarMode, SpanMapper};
@@ -55,17 +55,21 @@ fn edited_tree(
             let mut span = origins.span_for(token.text_range());
             span.anchor.file_id =
                 EditionedFileId::new(FileId::from_raw(INSERTED), span.anchor.file_id.edition());
-            for (part, original) in [
-                (&edit.before, false),
-                (&edit.value, edit.value == token.text()),
-                (&edit.after, false),
+            for (part, original, range) in [
+                (&edit.before, false, TextRange::empty(span.range.start())),
+                (&edit.value, edit.value == token.text(), span.range),
+                (&edit.after, false, TextRange::empty(span.range.end())),
             ] {
                 if original {
                     emit(token.kind(), token.text(), From::Token(start));
                 } else {
                     let lexed = parser::LexedStr::new(edition, part);
                     for i in 0..lexed.len() {
-                        emit(lexed.kind(i), lexed.text(i), From::Inserted(span));
+                        emit(
+                            lexed.kind(i),
+                            lexed.text(i),
+                            From::Inserted(Span { range, ..span }),
+                        );
                     }
                 }
             }
@@ -86,28 +90,67 @@ fn edited_tree(
 }
 
 impl View {
-    fn input_token(&self, token: &SyntaxToken) -> Result<SyntaxToken> {
-        let span = span_at(&self.expansion.map, token.text_range().start())
-            .ok_or("expanded token has no span")?;
-        if span.anchor.file_id.file_id().index() != INPUT {
+    fn input_edits(&self, edit: &Edit) -> Result<Vec<Edit>> {
+        let token = &edit.token;
+        let range = token.text_range();
+        let map = &self.expansion.map;
+        let mut spans = map.spans_for_range(range);
+        let first = span_at(map, range.start()).ok_or("expanded token has no span")?;
+        let last =
+            span_at(map, range.end() - TextSize::new(1)).ok_or("expanded token has no span")?;
+        if first.anchor.file_id.file_id().index() != INPUT
+            || last.anchor.file_id != first.anchor.file_id
+            || spans.any(|s| s.anchor.file_id != first.anchor.file_id)
+        {
             return Err(format!(
-                "`{}` comes from the macro definition or builtin, not the call arguments",
-                token.text()
+                "`{token}` comes from the macro definition or builtin, not the call arguments"
             )
             .into());
         }
-        self.input
+        let input = first.range.cover(last.range);
+        let start = self
+            .input
             .syntax()
-            .token_at_offset(span.range.start())
-            .right_biased()
-            .filter(|t| t.text_range() == span.range && t.text() == token.text())
-            .ok_or_else(|| {
-                format!(
-                    "`{}` does not correspond to one original input token",
-                    token.text()
-                )
-                .into()
+            .token_at_offset(input.start())
+            .right_biased();
+        let parts = std::iter::successors(start, |t| t.next_token())
+            .take_while(|t| input.contains_range(t.text_range()))
+            .collect::<Vec<_>>();
+        if parts.is_empty() || parts.iter().map(|t| t.text()).collect::<String>() != token.text() {
+            return Err(
+                format!("`{token}` does not correspond to its original argument tokens").into(),
+            );
+        }
+        let last = parts.len() - 1;
+        Ok(parts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let before = if i == 0 {
+                    edit.before.clone()
+                } else {
+                    String::new()
+                };
+                let after = if i == last {
+                    edit.after.clone()
+                } else {
+                    String::new()
+                };
+                let value = if edit.value == token.text() {
+                    t.text().to_owned()
+                } else if i == 0 {
+                    edit.value.clone()
+                } else {
+                    String::new()
+                };
+                (!before.is_empty() || !after.is_empty() || value != t.text()).then_some(Edit {
+                    token: t,
+                    before,
+                    value,
+                    after,
+                })
             })
+            .collect())
     }
 }
 
@@ -128,19 +171,20 @@ impl Macros {
             let name = v.site.node.to_string();
             let mut input = Vec::<Edit>::new();
             for e in &changes {
-                let token = v
-                    .input_token(&e.token)
-                    .map_err(|err| format!("cannot rewrite `{name}`: {err}"))?;
-                let projected = Edit { token, ..e.clone() };
-                if let Some(existing) = input.iter().find(|e| e.token == projected.token) {
-                    if *existing != projected {
-                        return Err(format!(
-                            "`{name}` needs different edits to the same input token"
-                        )
-                        .into());
+                for projected in v
+                    .input_edits(e)
+                    .map_err(|err| format!("cannot rewrite `{name}`: {err}"))?
+                {
+                    if let Some(existing) = input.iter().find(|e| e.token == projected.token) {
+                        if *existing != projected {
+                            return Err(format!(
+                                "`{name}` needs different edits to the same input token"
+                            )
+                            .into());
+                        }
+                    } else {
+                        input.push(projected);
                     }
-                } else {
-                    input.push(projected);
                 }
             }
             if !common.is_empty() {

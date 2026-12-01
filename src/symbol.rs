@@ -284,7 +284,10 @@ fn scopes(location: &Location) -> Vec<Location> {
         .filter(|node| {
             matches!(
                 node.kind(),
-                SyntaxKind::SOURCE_FILE | SyntaxKind::ITEM_LIST | SyntaxKind::STMT_LIST
+                SyntaxKind::SOURCE_FILE
+                    | SyntaxKind::MACRO_ITEMS
+                    | SyntaxKind::ITEM_LIST
+                    | SyntaxKind::STMT_LIST
             ) && !(location.parents.last().is_some_and(|frame| {
                 node == &location.root
                     || (frame.delimited && node.parent().as_ref() == Some(&location.root))
