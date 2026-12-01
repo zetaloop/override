@@ -1,10 +1,10 @@
 # Patch workspaces
 
-A patch workspace lets you keep the changes to a dependency in a small Rust program. Run it when you want to publish an edited version. Projects that use the result depend on the published crate as usual.
+A patch workspace keeps your edits to an upstream dependency in a small Rust program that generates an updated crate ready to depend on or publish.
 
 ## Declare the upstream packages
 
-For example, suppose your project uses `either` and you want a compiler warning when a caller discards an `Either` value. Give the patch program its own workspace and select the upstream version in `patches/Cargo.toml`:
+Suppose your project uses `either` and you want `#[must_use]` on `Either`. Create a dedicated workspace in `patches/Cargo.toml` pinning the upstream crate:
 
 ```toml
 [package]
@@ -22,7 +22,7 @@ either = "=1.19.0"
 
 ## Prepare, edit and write
 
-In `patches/src/main.rs`, add `#[must_use]` to the enum and name the resulting package `checked-either`:
+In `patches/src/main.rs`, add `#[must_use]` to `Either` and rename the package to `checked-either`:
 
 ```rust
 use std::path::Path;
@@ -47,24 +47,22 @@ fn main() -> Result<()> {
 }
 ```
 
-`prepare` starts from the published archive for a registry dependency, the listed files for a vendored dependency, or the files Cargo would package for a Git or path dependency. Choose an empty output directory: each subsequent run recreates that copy from the upstream source.
+`prepare` populates the output directory from the registry archive, vendored file list, or Cargo package file list, recreating a clean copy on each run.
 
 ## Trying the edited crate
 
-From the project root, run `cargo run --manifest-path patches/Cargo.toml`. Point your application's `either` dependency at the result:
+Run `cargo run --manifest-path patches/Cargo.toml`, then point your project's `either` dependency at the generated crate:
 
 ```toml
 [dependencies]
 either = { package = "checked-either", path = "patches/target/out/checked-either" }
 ```
 
-The application can still import `either::Either`. If a function returns `Either` and its caller discards the result, `cargo check` now reports an unused value.
-
-To publish, run `cargo publish --manifest-path patches/target/out/checked-either/Cargo.toml` and use `version = "0.1.0"` in place of `path` in the application. The example carries the upstream license files into the new package. It excludes the working copy's marker and the two files Cargo generates again during packaging.
+Existing code continues to import `either::Either`, and discarding an `Either` value now triggers a compiler warning. To publish, run `cargo publish --manifest-path patches/target/out/checked-either/Cargo.toml` and switch `path` to `version = "0.1.0"`.
 
 ## Editing across files
 
-Paths passed to `edit` and `read` are relative to the prepared directory. When an edit needs a declaration in another file, read it and add it as context:
+Paths passed to `edit` and `read` are relative to the prepared directory. When an edit needs declarations from another module, read that file and attach it as context:
 
 ```rust
 let declarations = sources.read("src/shared.rs")?;
@@ -75,15 +73,11 @@ sources.edit("src/worker.rs", |source| {
 })?;
 ```
 
-`edit` saves the file when the closure succeeds. For other resources, `sources.path("config.txt")?` gives the full path. Source files use the package's Rust edition unless you select a target with `sources.target(target)?`. See [Editing Rust](editing.md) for more ways to select and change code.
-
-With `expand`, extraction follows a dependency's declarative macros through the target's Cargo dependencies. If several targets or modules include the same file through `mod`, `#[path]` or a literal `include!`, extraction uses their respective bindings. The edited file and its sibling modules come from the prepared copy.
-
-For a patch intended only for a build script, `sources.target(upstream.build_script()?)?` selects its crate root and build-dependency aliases. Edits still write to the same file on disk.
+`edit` writes the file when the closure succeeds, and `sources.path("config.txt")?` returns the path to any other file in the prepared copy. To scope the Rust edition and macro resolution to a specific Cargo target such as a build script, call `sources.target(upstream.build_script()?)?` before editing. See [Editing Rust](editing.md) for the editing API.
 
 ## Publishing related crates
 
-When another generated crate depends on `either`, change its manifest to use `checked-either`. Keeping the dependency key lets its source keep using `either::`:
+When another generated crate depends on `either`, rewrite its manifest entry to point at `checked-either` while keeping the `either` dependency key:
 
 ```rust
 sources.manifest(|manifest| {
@@ -95,11 +89,11 @@ sources.manifest(|manifest| {
 })?;
 ```
 
-List the generated crates in a workspace manifest under `target/out`, then run `cargo publish --workspace` from that directory. The [parser patch program](https://github.com/zetaloop/override/blob/main/patches/src/main.rs) shows a complete example.
+Add a workspace `Cargo.toml` under `target/out` listing the generated crates, then run `cargo publish --workspace` from that directory. See [patches/src/main.rs](../patches/src/main.rs) for a multi-crate setup.
 
 ## Using an existing metadata graph
 
-`Package::load` selects a package by its manifest. If you already have a Cargo metadata graph, select it by ID instead. To prepare a registry archive, supply the configuration that tells Cargo where the archive came from:
+When you already have a `cargo_metadata::Metadata` value, select a package by ID with `Package::from_metadata` and attach Cargo's registry configuration via `Config`:
 
 ```rust
 use r#override::{Config, Package};
@@ -109,4 +103,4 @@ let package = Package::from_metadata(metadata, &id)?.config(config);
 let sources = package.prepare(destination)?;
 ```
 
-If the original command used `--config` to select a registry mirror, apply those settings to `config` as well. Packages selected through `dependency` share that configuration. When the same dependency name selects different packages on different platforms, pass the relevant declaration from `package.data().dependencies` to `package.resolve(declaration)?`.
+Apply any `--config` overrides from the original Cargo invocation to `config` as well. When a dependency name resolves to different packages across target platforms, pass the matching entry from `package.data().dependencies` to `package.resolve(declaration)?`.
