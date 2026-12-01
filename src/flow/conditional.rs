@@ -89,6 +89,7 @@ pub(super) fn choose(rows: &[(&Analysis, String)], root: &str) -> Option<String>
 impl Contract {
     fn from_cases(
         source: &crate::Source,
+        location: &crate::source::Location,
         signature: &ast::Fn,
         region: &[ra_ap_syntax::SyntaxElement],
         cases: &[&Analysis],
@@ -189,9 +190,11 @@ impl Contract {
             common.ty = choose(&types, common.root())
                 .ok_or("exit value types cannot be distinguished by a caller cfg")?;
         }
-        if !common.exits.is_empty()
-            || (super::has_tail_value(region) && cases.iter().any(|a| !a.bindings.is_empty()))
-        {
+        if super::needs_names(
+            !common.exits.is_empty(),
+            cases.iter().any(|a| !a.bindings.is_empty()),
+            region,
+        ) {
             common.names.sources(source);
             common.names.collect(signature.syntax());
             for u in &common.uses {
@@ -199,7 +202,23 @@ impl Contract {
             }
             #[cfg(feature = "expand")]
             for a in cases {
-                common.names.0.extend(a.names.iter().cloned());
+                if let Some(names) = &a.names {
+                    common.names.0.extend(names.iter().cloned());
+                } else if let Some(first) = region.first() {
+                    // A different configuration can introduce a match in this caller too.
+                    let worlds = a
+                        .world
+                        .as_deref()
+                        .map(|w| std::slice::from_ref(&w.configuration))
+                        .unwrap_or(&location.conditions);
+                    for (_, names) in Case::each(worlds, |case| {
+                        let (src, at) = source.in_case(location, case);
+                        let graph = crate::expand::CallGraph::for_source(&src, &at)?;
+                        Ok(a.macros.names_in(graph.as_ref(), &at, first.text_range()))
+                    })? {
+                        common.names.0.extend(names)
+                    }
+                }
                 for call in &a.macros.calls {
                     for (_, _, _, root) in a.macros.trees(call.views.clone()) {
                         common.names.collect(root);
@@ -207,6 +226,8 @@ impl Contract {
                 }
             }
         }
+        #[cfg(not(feature = "expand"))]
+        let _ = location;
         Ok(common)
     }
 
@@ -305,14 +326,21 @@ impl Selected<'_> {
                 &self,
                 &mut library,
             )?;
-            let common =
-                Contract::from_cases(self.source, &signature, &region, &[&a], library.as_ref())?;
+            let common = Contract::from_cases(
+                self.source,
+                &self.location,
+                &signature,
+                &region,
+                &[&a],
+                library.as_ref(),
+            )?;
             let writes = common.writes(self.source, &signature, &[&a])?;
             return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
         }
         let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
         let common = Contract::from_cases(
             self.source,
+            &self.location,
             &signature,
             &region,
             &analyses,

@@ -467,7 +467,7 @@ pub(crate) struct Analysis {
     facts: std::collections::BTreeMap<String, bool>,
     world: Option<std::rc::Rc<crate::condition::Case>>,
     #[cfg(feature = "expand")]
-    names: HashSet<String>,
+    names: Option<HashSet<String>>,
     direct: bool,
 }
 
@@ -727,12 +727,11 @@ impl Analysis {
         #[cfg(feature = "expand")]
         let (macros, names) = {
             let mut macros = macros;
-            let mut names = HashSet::new();
-            if (options.control_flow || (!bindings.is_empty() && has_tail_value(region)))
-                && let Some(first) = region.first()
-            {
-                macros.binding_names(source, location, first.text_range(), &mut names)?;
-            }
+            let names = region
+                .first()
+                .filter(|_| needs_names(!exits.is_empty(), !bindings.is_empty(), region))
+                .map(|first| macros.binding_names(source, location, first.text_range()))
+                .transpose()?;
             macros.finish();
             (macros, names)
         };
@@ -1050,6 +1049,10 @@ pub(super) fn has_tail_value(region: &[SyntaxElement]) -> bool {
         .rfind(|element| !element.kind().is_trivia())
         .and_then(SyntaxElement::as_node)
         .is_some_and(|node| ast::Expr::can_cast(node.kind()) && !diverges(node))
+}
+
+fn needs_names(exits: bool, outputs: bool, region: &[SyntaxElement]) -> bool {
+    exits || outputs && has_tail_value(region)
 }
 
 fn diverges(node: &SyntaxNode) -> bool {

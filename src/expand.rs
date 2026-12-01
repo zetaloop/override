@@ -214,17 +214,26 @@ impl Macros {
         source: &Source,
         at: &Location,
         range: TextRange,
-        names: &mut HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<HashSet<String>> {
         self.ensure_mounted_graph(source, at)?;
-        if let Some(graph) = &self.graph {
-            graph.binding_names(at, names);
+        Ok(self.names_in(self.graph.as_ref(), at, range))
+    }
+
+    pub fn names_in(
+        &self,
+        graph: Option<&CallGraph>,
+        at: &Location,
+        range: TextRange,
+    ) -> HashSet<String> {
+        let mut names = HashSet::new();
+        if let Some(graph) = graph {
+            graph.binding_names(at, &mut names);
             graph.scope.names_at(
                 std::iter::once(range).chain(self.calls.iter().map(|c| c.site.range())),
-                names,
+                &mut names,
             );
         }
-        Ok(())
+        names
     }
 
     fn load(&mut self, source: &Source) -> Result<()> {
