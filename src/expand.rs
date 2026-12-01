@@ -237,13 +237,24 @@ impl Macros {
             .map(|lit| lit.to_string().trim_matches('"').parse::<usize>())
             .transpose()?
             .unwrap_or(128);
-        let mut roots = roots;
-        for &(module, edition, text) in mbe::stdlib::SOURCES {
-            let mut root = Location::root(fragment::file(text, edition)?, edition);
-            let (krate, path) = module.split_once("::").unwrap_or((module, ""));
-            root.krate = krate.into();
-            root.module = path.into();
-            roots.push(root);
+        std::thread_local! {
+            static STDLIB: std::cell::LazyCell<Vec<Location>> = std::cell::LazyCell::new(|| {
+                let mut defs = Vec::new();
+                for &(module, edition, text) in mbe::stdlib::SOURCES {
+                    let node = fragment::file(text, edition).expect("valid embedded stdlib source");
+                    let mut root = Location::root(node, edition);
+                    let (krate, path) = module.split_once("::").unwrap_or((module, ""));
+                    root.krate = krate.into();
+                    root.module = path.into();
+                    defs.extend(
+                        root.node
+                            .descendants()
+                            .filter(|n| n == &root.node || ast::Item::can_cast(n.kind()))
+                            .map(|n| root.at(n)),
+                    );
+                }
+                defs
+            });
         }
         for root in roots {
             self.definitions.extend(
@@ -253,6 +264,7 @@ impl Macros {
                     .map(|n| root.at(n)),
             );
         }
+        STDLIB.with(|defs| self.definitions.extend_from_slice(defs));
         Ok(())
     }
 

@@ -434,6 +434,7 @@ struct Modules<'a> {
     edition: Edition,
     files: Vec<File>,
     stack: Vec<PathBuf>,
+    canonical: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl<'a> Modules<'a> {
@@ -451,6 +452,7 @@ impl<'a> Modules<'a> {
             session,
             files: Vec::new(),
             stack: Vec::new(),
+            canonical: BTreeMap::new(),
         };
         modules.read(root, root.parent().unwrap(), "", &[])?;
         Ok(modules.files)
@@ -463,7 +465,14 @@ impl<'a> Modules<'a> {
         conditions: &[Predicate],
     ) -> Result<()> {
         let path = self.directory.join(file);
-        let abs = fs::canonicalize(&path)?;
+        let abs = match self.canonical.get(&path) {
+            Some(p) => p.clone(),
+            None => {
+                let abs = fs::canonicalize(&path)?;
+                self.canonical.insert(path.clone(), abs.clone());
+                abs
+            }
+        };
         if self.stack.contains(&abs) {
             return Ok(());
         }
@@ -524,11 +533,24 @@ impl<'a> Modules<'a> {
                 )
                 .collect::<Vec<_>>()
         };
-        for call in root
-            .descendants()
-            .filter_map(ast::MacroCall::cast)
-            .filter(|c| local(c.syntax()))
-        {
+        let mut calls = Vec::new();
+        let mut mods = Vec::new();
+        for node in root.descendants() {
+            match node.kind() {
+                ra_ap_syntax::SyntaxKind::MACRO_CALL if local(&node) => {
+                    if let Some(call) = ast::MacroCall::cast(node) {
+                        calls.push(call);
+                    }
+                }
+                ra_ap_syntax::SyntaxKind::MODULE if local(&node) => {
+                    if let Some(m) = ast::Module::cast(node) {
+                        mods.push(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for call in calls {
             let Some(path) = call.path() else { continue };
             if !matches!(
                 crate::resolve::path_name(&path).as_str(),
@@ -564,11 +586,7 @@ impl<'a> Modules<'a> {
                 }
             }
         }
-        for m in root
-            .descendants()
-            .filter_map(ast::Module::cast)
-            .filter(|m| local(m.syntax()))
-        {
+        for m in mods {
             let Some(n) = m.name() else { continue };
             let stem = crate::resolve::ident(n.text());
             let logical = if parent.is_empty() {

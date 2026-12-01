@@ -564,6 +564,16 @@ impl Analysis {
                 ..Self::default()
             });
         }
+        #[cfg(all(feature = "build", feature = "expand"))]
+        let discovering = || {
+            source.world.as_ref().is_some_and(|w| {
+                !w.has_cargo_site() && w.sites.get().is_some_and(|s| !s.is_empty())
+            })
+        };
+        #[cfg(all(feature = "build", feature = "expand"))]
+        if discovering() {
+            return Ok(Self::default());
+        }
         let tail = tail && options.outputs.is_empty();
         let mut bindings: Vec<(String, ast::Pat)> = Vec::new();
         if !options.outputs.is_empty() {
@@ -592,6 +602,11 @@ impl Analysis {
                 bindings.push((name.text().to_owned(), binding.into()));
             }
         }
+        let imports = Imports::new(source, &scope, signature, &mut macros)?;
+        #[cfg(all(feature = "build", feature = "expand"))]
+        if discovering() {
+            return Ok(Self::default());
+        }
         let Exits {
             macros,
             jumps,
@@ -604,7 +619,7 @@ impl Analysis {
             location,
             region,
             if split { &outside } else { &[] },
-            Imports::new(source, &scope, signature, &mut macros)?,
+            imports,
             macros,
             !direct,
         )?;
