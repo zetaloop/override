@@ -192,6 +192,12 @@ impl Macros {
         Ok(self.graph.is_some())
     }
 
+    pub fn finish(&mut self) {
+        if self.graph.as_ref().is_some_and(CallGraph::is_shared) {
+            self.graph = None;
+        }
+    }
+
     fn ensure_mounted_graph(&mut self, source: &Source, at: &Location) -> Result<()> {
         #[cfg(feature = "build")]
         let mounted = source.input.is_some();

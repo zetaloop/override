@@ -7,7 +7,101 @@ pub(crate) struct File {
     pub path: VfsPath,
     pub module: String,
     pub conditions: Vec<crate::condition::Predicate>,
+    pub text: Option<std::rc::Rc<str>>,
     pub syntax: SyntaxNode,
+}
+
+type RootKey = (String, VfsPath, base_db::TargetKind, ra_ap_syntax::Edition);
+
+#[derive(Clone, Default)]
+pub(crate) struct Session(std::rc::Rc<std::cell::RefCell<SessionState>>);
+
+#[derive(Default)]
+struct SessionState {
+    db: Option<Db>,
+    busy: bool,
+    cwd: Option<Arc<base_db::AbsPathBuf>>,
+    ws: Option<Arc<CrateWorkspaceData>>,
+    next_file: u32,
+    files: std::collections::HashMap<(SourceRootId, VfsPath), (FileId, std::rc::Rc<str>)>,
+    roots: Vec<(RootKey, Vec<FileId>)>,
+    #[cfg(feature = "build")]
+    parsed: std::collections::HashMap<
+        (std::path::PathBuf, ra_ap_syntax::Edition),
+        (std::rc::Rc<str>, SyntaxNode),
+    >,
+}
+
+pub(super) struct Lease {
+    session: Option<Session>,
+    db: Option<Db>,
+}
+
+impl Lease {
+    pub fn is_shared(&self) -> bool {
+        self.session.is_some()
+    }
+}
+
+impl std::ops::Deref for Lease {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        self.db.as_ref().expect("active Salsa database")
+    }
+}
+
+impl std::ops::DerefMut for Lease {
+    fn deref_mut(&mut self) -> &mut Db {
+        self.db.as_mut().expect("active Salsa database")
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(session) = &self.session
+            && let Some(db) = self.db.take()
+        {
+            session.release(db);
+        }
+    }
+}
+
+impl Session {
+    fn init_db() -> Db {
+        let mut db = Db::default();
+        base_db::set_all_crates_with_durability(&mut db, [], Durability::HIGH);
+        base_db::LibraryRoots::new(&db, Default::default());
+        base_db::LocalRoots::new(&db, Default::default());
+        hir_expand::proc_macro::ProcMacros::init_default(&db, Durability::HIGH);
+        hir_def::set_expand_proc_attr_macros(&mut db, false);
+        db
+    }
+
+    fn release(&self, db: Db) {
+        let mut state = self.0.borrow_mut();
+        state.db = Some(db);
+        state.busy = false;
+    }
+
+    #[cfg(feature = "build")]
+    pub fn parse(
+        &self,
+        path: &std::path::Path,
+        edition: ra_ap_syntax::Edition,
+        raw: String,
+    ) -> (std::rc::Rc<str>, SyntaxNode) {
+        let mut state = self.0.borrow_mut();
+        let key = (path.to_path_buf(), edition);
+        if let Some((old_text, node)) = state.parsed.get(&key)
+            && old_text.as_ref() == raw.as_str()
+        {
+            return (old_text.clone(), node.clone());
+        }
+        let node = ra_ap_syntax::SourceFile::parse(&raw, edition).syntax_node();
+        let rc: std::rc::Rc<str> = raw.into();
+        state.parsed.insert(key, (rc.clone(), node.clone()));
+        (rc, node)
+    }
 }
 
 #[derive(Clone)]
@@ -33,6 +127,10 @@ pub(crate) struct CallGraph {
 }
 
 impl CallGraph {
+    pub(in crate::expand) fn is_shared(&self) -> bool {
+        self.scope.db.is_shared()
+    }
+
     pub(in crate::expand) fn binding_names(
         &self,
         at: &Location,
@@ -49,83 +147,187 @@ impl CallGraph {
     }
 
     pub fn new(source: &Source, site: &Location, units: &[Unit]) -> Option<Self> {
+        use salsa::Setter as _;
         let f = site.ancestors().into_iter().find_map(ast::Fn::cast)?;
-        let mut db = Db::default();
-        base_db::set_all_crates_with_durability(&mut db, [], Durability::HIGH);
-        base_db::LibraryRoots::new(&db, Default::default());
-        base_db::LocalRoots::new(&db, Default::default());
-        hir_expand::proc_macro::ProcMacros::init_default(&db, Durability::HIGH);
-        hir_def::set_expand_proc_attr_macros(&mut db, false);
-        let ws = Arc::new(CrateWorkspaceData {
-            target: Err("virtual crate".into()),
-            toolchain: None,
-        });
-        let cwd = Arc::new(base_db::AbsPathBuf::assert_utf8(
-            std::env::current_dir().ok()?,
-        ));
-        let mut change = FileChange::default();
+        #[cfg(feature = "build")]
+        let shared = source
+            .input
+            .as_ref()
+            .filter(|i| !i.session.0.borrow().busy)
+            .map(|i| i.session.clone());
+        #[cfg(not(feature = "build"))]
+        let shared: Option<Session> = None;
+        let active = shared.clone().unwrap_or_default();
+        let (mut db, ws, cwd) = {
+            let mut state = active.0.borrow_mut();
+            let raw_db = state.db.take().unwrap_or_else(Session::init_db);
+            if state.ws.is_none() {
+                state.ws = Some(Arc::new(CrateWorkspaceData {
+                    target: Err("virtual crate".into()),
+                    toolchain: None,
+                }));
+            }
+            if state.cwd.is_none() {
+                let Ok(dir) = std::env::current_dir() else {
+                    state.db = Some(raw_db);
+                    return None;
+                };
+                state.cwd = Some(Arc::new(base_db::AbsPathBuf::assert_utf8(dir)));
+            }
+            state.busy = shared.is_some();
+            (
+                Lease {
+                    session: shared,
+                    db: Some(raw_db),
+                },
+                state.ws.as_ref().unwrap().clone(),
+                state.cwd.as_ref().unwrap().clone(),
+            )
+        };
         let mut graph = CrateGraphBuilder::default();
-        let mut roots = Vec::new();
         let mut ids = Vec::new();
-        let mut next = 0;
-        let mut caller = None;
+        let mut caller_info = None;
         let mut modules = std::collections::HashMap::new();
         let mut inventory = Vec::new();
         let world = source.world.clone().unwrap_or_default();
-        for (idx, unit) in units.iter().enumerate() {
-            let edition = unit.edition;
-            let mut files = FileSet::default();
-            let mut root = None;
-            let mut loaded = std::collections::HashSet::new();
-            for file in &unit.files {
-                let p = &file.path;
-                if !loaded.insert(p) {
-                    continue;
-                }
-                let id = FileId::from_raw(next);
-                next += 1;
-                modules.insert(id, file.module.clone());
-                files.insert(id, p.clone());
-                let current = idx == 0 && unit.current.as_ref() == Some(p);
-                change.change_file(id, Some(file.syntax.to_string()));
-                if current {
-                    caller = Some(base_db::EditionedFileId::new(&db, id, edition));
-                    if idx == 0 {
-                        modules.insert(id, source.module.clone());
+        let mut roots_dirty = false;
+        let mut missing_root = false;
+        {
+            let mut state = active.0.borrow_mut();
+            for (idx, unit) in units.iter().enumerate() {
+                let edition = unit.edition;
+                let sysroot = matches!(unit.world.as_str(), "core" | "alloc" | "std");
+                let durability = if sysroot {
+                    Durability::HIGH
+                } else {
+                    Durability::LOW
+                };
+                let root_key = (unit.world.clone(), unit.root.clone(), unit.kind, edition);
+                let root_idx =
+                    if let Some(pos) = state.roots.iter().position(|(k, _)| k == &root_key) {
+                        pos
+                    } else {
+                        let pos = state.roots.len();
+                        state.roots.push((root_key, Vec::new()));
+                        pos
+                    };
+                let root_id = SourceRootId(root_idx as u32);
+                let mut unit_fids = Vec::new();
+                let mut files = FileSet::default();
+                let mut root = None;
+                let mut loaded = std::collections::HashSet::new();
+                let mut dirty_texts = Vec::new();
+                for file in &unit.files {
+                    let p = &file.path;
+                    if !loaded.insert(p) {
+                        continue;
+                    }
+                    let text: std::rc::Rc<str> = match &file.text {
+                        Some(rc) => rc.clone(),
+                        None => file.syntax.to_string().into(),
+                    };
+                    let key = (root_id, p.clone());
+                    let id = if let Some((existing, old)) = state.files.get_mut(&key) {
+                        let fid = *existing;
+                        if old.as_ref() != text.as_ref() {
+                            *old = text.clone();
+                            dirty_texts.push((fid, text));
+                        }
+                        fid
+                    } else {
+                        let fid = FileId::from_raw(state.next_file);
+                        state.next_file += 1;
+                        state.files.insert(key, (fid, text.clone()));
+                        db.set_file_source_root_with_durability(fid, root_id, durability);
+                        dirty_texts.push((fid, text));
+                        fid
+                    };
+                    unit_fids.push(id);
+                    files.insert(id, p.clone());
+                    modules.insert(id, file.module.clone());
+                    let current = idx == 0 && unit.current.as_ref() == Some(p);
+                    if current {
+                        caller_info = Some((id, edition));
+                        if idx == 0 {
+                            modules.insert(id, source.module.clone());
+                        }
+                    }
+                    if p == &unit.root {
+                        root = Some(id);
                     }
                 }
-                if p == &unit.root {
-                    root = Some(id);
+                if state.roots[root_idx].1 != unit_fids {
+                    state.roots[root_idx].1 = unit_fids.clone();
+                    let sr = if sysroot {
+                        SourceRoot::new_library(files)
+                    } else {
+                        SourceRoot::new_local(files)
+                    };
+                    db.set_source_root_with_durability(root_id, Arc::new(sr), durability);
+                    roots_dirty = true;
                 }
-            }
-            for feature in &unit.fixed {
-                world.require(&unit.world, format!("feature={feature:?}"));
-            }
-            inventory.push(Inventory::new(unit));
-            let cfg = world.options(&unit.world);
-            roots.push(SourceRoot::new_local(files));
-            let origin = if matches!(unit.world.as_str(), "core" | "alloc" | "std") {
-                CrateOrigin::Lang(base_db::LangCrateOrigin::from(unit.world.as_str()))
-            } else {
-                CrateOrigin::Local {
-                    repo: None,
-                    name: None,
+                for (fid, text) in dirty_texts {
+                    db.set_file_text_with_durability(fid, &text, durability);
                 }
-            };
-            ids.push(graph.add_crate_root(
-                root?,
-                edition,
-                None,
-                None,
-                cfg,
-                None,
-                Default::default(),
-                origin,
-                vec![],
-                unit.kind,
-                cwd.clone(),
-                ws.clone(),
-            ));
+                for feature in &unit.fixed {
+                    world.require(&unit.world, format!("feature={feature:?}"));
+                }
+                inventory.push(Inventory::new(unit));
+                let cfg = world.options(&unit.world);
+                let origin = if sysroot {
+                    CrateOrigin::Lang(base_db::LangCrateOrigin::from(unit.world.as_str()))
+                } else {
+                    CrateOrigin::Local {
+                        repo: None,
+                        name: None,
+                    }
+                };
+                let Some(root) = root else {
+                    missing_root = true;
+                    break;
+                };
+                ids.push(graph.add_crate_root(
+                    root,
+                    edition,
+                    None,
+                    None,
+                    cfg,
+                    None,
+                    Default::default(),
+                    origin,
+                    vec![],
+                    unit.kind,
+                    cwd.clone(),
+                    ws.clone(),
+                ));
+            }
+            if !missing_root && roots_dirty {
+                let local_ids: Vec<_> = state
+                    .roots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ((w, _, _, _), _))| {
+                        !matches!(w.as_str(), "core" | "alloc" | "std")
+                    })
+                    .map(|(idx, _)| SourceRootId(idx as u32))
+                    .collect();
+                let lib_ids: Vec<_> = state
+                    .roots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ((w, _, _, _), _))| matches!(w.as_str(), "core" | "alloc" | "std"))
+                    .map(|(idx, _)| SourceRootId(idx as u32))
+                    .collect();
+                base_db::LocalRoots::get(&*db)
+                    .set_roots(&mut *db)
+                    .to(local_ids.into_iter().collect());
+                base_db::LibraryRoots::get(&*db)
+                    .set_roots(&mut *db)
+                    .to(lib_ids.into_iter().collect());
+            }
+        }
+        if missing_root {
+            return None;
         }
         for (i, u) in units.iter().enumerate() {
             for (alias, dep) in &u.deps {
@@ -146,15 +348,18 @@ impl CallGraph {
                     .ok()?;
             }
         }
-        change.set_roots(roots);
-        change.set_crate_graph(graph);
-        let ids_map = change.apply(&mut db)?;
+        let change = FileChange {
+            roots: None,
+            files_changed: Vec::new(),
+            crate_graph: Some(graph),
+        };
+        let ids_map = change.apply(&mut *db)?;
         let crates: Vec<_> = ids.iter().map(|id| ids_map[id]).collect();
         for (i, &krate) in crates.iter().enumerate() {
             if matches!(units[i].world.as_str(), "core" | "alloc" | "std") {
                 continue;
             }
-            for (module, data) in crate_def_map(&db, krate).modules() {
+            for (module, data) in crate_def_map(&*db, krate).modules() {
                 let mut calls = data.scope.all_macro_calls().peekable();
                 if calls.peek().is_none() {
                     continue;
@@ -162,11 +367,12 @@ impl CallGraph {
                 let module = super::module_path(&db, module);
                 for id in calls {
                     let file = hir_expand::HirFileId::from(id);
-                    inventory[i].collect(&module, &[], file.parse_or_expand(&db));
+                    inventory[i].collect(&module, &[], file.parse_or_expand(&*db));
                 }
             }
         }
-        let caller = caller?;
+        let (caller_id, caller_edition) = caller_info?;
+        let caller = base_db::EditionedFileId::new(&*db, caller_id, caller_edition);
         let scope = Scope::in_file(
             db,
             crates[0],
@@ -222,6 +428,7 @@ impl CallGraph {
                     path: p,
                     module: loc.module,
                     conditions: Vec::new(),
+                    text: None,
                     syntax: loc.root,
                 });
             }
@@ -263,7 +470,7 @@ impl CallGraph {
     ) -> Option<(crate::symbol::Binding, Option<hir_expand::MacroCallId>)> {
         use hir_def::resolver::HasResolver;
         use hir_expand::{HirFileId, MacroDefKind};
-        let db = &self.scope.db;
+        let db: &Db = &self.scope.db;
         let (_, map) = Body::with_source_map(db, self.scope.owner);
         let id = if original {
             self.scope.call_id(call)
@@ -864,7 +1071,7 @@ impl CallGraph {
             .scope
             .context(origin.range(), &symbol)
             .and_then(|(scope, _)| scope);
-        let db = &self.scope.db;
+        let db: &Db = &self.scope.db;
         let resolver = resolver_for_scope(db, self.scope.owner, scope);
         globs.iter().all(|u| {
             let target = crate::symbol::import_target(u);

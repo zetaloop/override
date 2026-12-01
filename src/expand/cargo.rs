@@ -1,3 +1,4 @@
+pub(crate) use super::scope::Session;
 use super::scope::{File, Unit};
 use crate::condition::{Case, Predicate};
 use crate::{Result, Source};
@@ -69,8 +70,14 @@ impl Input {
                 continue;
             }
             let edition = crate::package::edition(target.edition)?;
-            let files: Rc<[File]> =
-                Modules::load(&self.directory, root, edition, Some((&edited, source)))?.into();
+            let files: Rc<[File]> = Modules::load(
+                &self.directory,
+                root,
+                edition,
+                Some((&edited, source)),
+                &self.session,
+            )?
+            .into();
             let mut routes = BTreeMap::<_, Vec<Predicate>>::new();
             for file in files.iter().filter(|f| f.syntax == source.root) {
                 if source.module.is_empty() || source.module == file.module {
@@ -134,10 +141,11 @@ impl Input {
                     let mut files = site.files.to_vec();
                     for file in files.iter_mut().filter(|f| f.path == site.file) {
                         file.syntax = src.root.clone();
+                        file.text = None;
                     }
                     files
                 } else {
-                    Modules::load(&dir, root, edition, None)?
+                    Modules::load(&dir, root, edition, None, &self.session)?
                 };
                 let kind = if target.is_custom_build() {
                     base_db::TargetKind::BuildScript
@@ -370,12 +378,14 @@ impl Input {
                         }
                         _ => continue,
                     };
+                    let syntax = crate::fragment::file(&text, edition)
+                        .expect("valid embedded stdlib source");
                     stdlib[slot].push(File {
                         path: VfsPath::new_virtual_path(path),
                         module: module.into(),
                         conditions: Vec::new(),
-                        syntax: crate::fragment::file(&text, edition)
-                            .expect("valid embedded stdlib source"),
+                        text: Some(text.into()),
+                        syntax,
                     });
                 }
                 stdlib
@@ -420,6 +430,7 @@ impl Input {
 struct Modules<'a> {
     directory: &'a Path,
     edited: Option<(&'a Path, &'a Source)>,
+    session: &'a Session,
     edition: Edition,
     files: Vec<File>,
     stack: Vec<PathBuf>,
@@ -431,11 +442,13 @@ impl<'a> Modules<'a> {
         root: &Path,
         edition: Edition,
         edited: Option<(&'a Path, &'a Source)>,
+        session: &'a Session,
     ) -> Result<Vec<File>> {
         let mut modules = Self {
             directory,
             edition,
             edited,
+            session,
             files: Vec::new(),
             stack: Vec::new(),
         };
@@ -454,16 +467,20 @@ impl<'a> Modules<'a> {
         if self.stack.contains(&abs) {
             return Ok(());
         }
-        let root = match self.edited {
-            Some((current, s)) if current == abs => s.root.clone(),
-            _ => ra_ap_syntax::SourceFile::parse(&fs::read_to_string(&path)?, self.edition)
-                .syntax_node(),
+        let (text, root) = match self.edited {
+            Some((current, s)) if current == abs => (None, s.root.clone()),
+            _ => {
+                let raw = fs::read_to_string(&path)?;
+                let (rc, node) = self.session.parse(&abs, self.edition, raw);
+                (Some(rc), node)
+            }
         };
         self.stack.push(abs);
         self.files.push(File {
             path: AbsPathBuf::assert_utf8(path).into(),
             module: name.into(),
             conditions: conditions.to_vec(),
+            text,
             syntax: root.clone(),
         });
         self.children(

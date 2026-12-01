@@ -31,6 +31,8 @@ use triomphe::Arc;
 mod graph;
 pub(crate) use graph::CallGraph;
 #[cfg(feature = "build")]
+pub(crate) use graph::Session;
+#[cfg(feature = "build")]
 pub(super) use graph::{File, Unit};
 
 #[salsa::db]
@@ -109,7 +111,7 @@ impl SourceDatabase for Db {
 
 pub(crate) struct Scope {
     case: Option<std::rc::Rc<crate::condition::Case>>,
-    db: Db,
+    db: graph::Lease,
     owner: DefWithBodyId,
     file: hir_expand::HirFileId,
     expressions: Vec<(TextRange, ExprId)>,
@@ -121,14 +123,14 @@ impl Scope {
     }
 
     fn in_file(
-        db: Db,
+        db: graph::Lease,
         krate: base_db::Crate,
         caller: base_db::EditionedFileId,
         owner: &Location,
         case: Option<std::rc::Rc<crate::condition::Case>>,
     ) -> Option<Self> {
         use hir_def::HasModule;
-        let mut modules = crate_def_map(&db, krate)
+        let mut modules = crate_def_map(&*db, krate)
             .modules()
             .map(|(_, m)| m)
             .collect::<Vec<_>>();
@@ -144,11 +146,11 @@ impl Scope {
                 }))
             };
             for i in m.scope.impls() {
-                associated(&i.impl_items(&db).items)
+                associated(&i.impl_items(&*db).items)
             }
             for t in m.scope.declarations() {
                 if let ModuleDefId::TraitId(t) = t {
-                    associated(&t.trait_items(&db).items)
+                    associated(&t.trait_items(&*db).items)
                 }
             }
             functions.extend(m.scope.declarations().filter_map(|d| {
@@ -159,43 +161,43 @@ impl Scope {
                 }
             }));
             for f in functions {
-                let loc = f.lookup(&db).source(&db);
-                if loc.file_id.original_file_respecting_includes(&db) == caller {
+                let loc = f.lookup(&*db).source(&*db);
+                if loc.file_id.original_file_respecting_includes(&*db) == caller {
                     if case.as_ref().is_some_and(|c| c.has_cargo_site())
-                        && module_path(&db, f.module(&db)) != crate::resolve::module_path(owner)
+                        && module_path(&db, f.module(&*db)) != crate::resolve::module_path(owner)
                     {
                         continue;
                     }
                     let range = loc
                         .as_ref()
                         .map(|f| f.syntax())
-                        .original_file_range_with_macro_call_input(&db)
+                        .original_file_range_with_macro_call_input(&*db)
                         .range;
                     if range != owner.range() {
                         if range.contains_range(owner.range()) {
                             modules.extend(
-                                Body::of(&db, f.into())
-                                    .blocks(&db)
+                                Body::of(&*db, f.into())
+                                    .blocks(&*db)
                                     .flat_map(|(_, map)| map.modules().map(|(_, m)| m)),
                             );
                         }
                         continue;
                     }
                     let owner = f.into();
-                    let (body, map) = Body::with_source_map(&db, owner);
+                    let (body, map) = Body::with_source_map(&*db, owner);
                     let expressions = body
                         .exprs()
                         .filter_map(|(id, _)| {
                             let src = map.expr_syntax(id).ok()?;
-                            let node = src.value.to_node(&src.file_id.parse_or_expand(&db));
+                            let node = src.value.to_node(&src.file_id.parse_or_expand(&*db));
                             let r = InFile::new(src.file_id, node.syntax())
-                                .original_file_range_with_macro_call_input(&db);
+                                .original_file_range_with_macro_call_input(&*db);
                             Some((r.range, id))
                         })
                         .collect();
                     return Some(Self {
                         case,
-                        db: db.clone(),
+                        db,
                         owner,
                         file: loc.file_id,
                         expressions,
@@ -207,7 +209,7 @@ impl Scope {
     }
 
     pub fn macro_declaration(&self, range: TextRange) -> Option<TextRange> {
-        let db = &self.db;
+        let db: &Db = &self.db;
         let source = self.file.original_file_respecting_includes(db);
         let syntax = source.parse(db).syntax_node();
         if !syntax.text_range().contains_range(range) {
@@ -225,7 +227,7 @@ impl Scope {
     }
 
     fn call_id(&self, call: &ast::MacroCall) -> Option<hir_expand::MacroCallId> {
-        let db = &self.db;
+        let db: &Db = &self.db;
         let (_, map) = Body::with_source_map(db, self.owner);
         if self.file.file_id().is_some() {
             return map.expansion(InFile::new(self.file, call));
@@ -240,7 +242,7 @@ impl Scope {
     }
 
     pub fn binding_user(&self, call: TextRange, name: &str) -> Option<TextRange> {
-        let db = &self.db;
+        let db: &Db = &self.db;
         let (body, map) = Body::with_source_map(db, self.owner);
         let scopes = ExprScopes::of(db, self.owner);
         let name = Name::new_root(crate::resolve::ident(name));
@@ -285,9 +287,10 @@ impl Scope {
             .map(|r| self.context(r, &name).and_then(|(s, _)| s))
             .filter(|s| seen.insert(*s))
         {
+            let db: &Db = &self.db;
             names.extend(
-                resolver_for_scope(&self.db, self.owner, scope)
-                    .names_in_scope(&self.db)
+                resolver_for_scope(db, self.owner, scope)
+                    .names_in_scope(db)
                     .into_keys()
                     .map(|n| n.as_str().to_owned()),
             );
@@ -296,7 +299,7 @@ impl Scope {
 
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
         self.observe(range, name, true);
-        let db = &self.db;
+        let db: &Db = &self.db;
         let Some((scope, _)) = self.context(range, &Name::new_root(name)) else {
             return Vec::new();
         };
@@ -333,7 +336,7 @@ impl Scope {
     }
 
     fn context(&self, at: TextRange, name: &Name) -> Option<(Option<ScopeId>, HygieneId)> {
-        let db = &self.db;
+        let db: &Db = &self.db;
         let body = Body::of(db, self.owner);
         let scopes = ExprScopes::of(db, self.owner);
         let (id,_,exact)=self.expressions.iter().filter_map(|&(r,id)|{
@@ -362,7 +365,7 @@ impl Scope {
             format!("cannot resolve `{name}` in the enclosing function after macro expansion")
         })?;
         scope.observe(at, name, false);
-        let db = &scope.db;
+        let db: &Db = &scope.db;
         let (_, map) = Body::with_source_map(db, scope.owner);
         let file = scope.file;
         let mut macros = super::Macros::default();
@@ -454,7 +457,7 @@ impl Scope {
 
     pub fn reference(&self, at: TextRange, name: &str, namespace: Namespace) -> Option<Reference> {
         self.observe(at, name, false);
-        let db = &self.db;
+        let db: &Db = &self.db;
         let name = Name::new_root(name.trim_start_matches("r#"));
         let (scope, hygiene) = self.context(at, &name)?;
         let resolver = resolver_for_scope(db, self.owner, scope);
@@ -574,7 +577,7 @@ impl crate::condition::Case {
 impl Scope {
     fn observe(&self, range: TextRange, name: &str, method: bool) {
         let Some(case) = &self.case else { return };
-        let db = &self.db;
+        let db: &Db = &self.db;
         let root = self.file.parse_or_expand(db);
         let Some(site) = root
             .text_range()

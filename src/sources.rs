@@ -20,6 +20,8 @@ const MARKER: &str = ".override-source";
 pub struct Sources {
     #[cfg(feature = "expand")]
     target: Option<Target>,
+    #[cfg(feature = "expand")]
+    session: crate::expand::cargo::Session,
     package: Package,
     directory: PathBuf,
     edition: Edition,
@@ -205,6 +207,8 @@ impl Package {
         Ok(Sources {
             #[cfg(feature = "expand")]
             target: None,
+            #[cfg(feature = "expand")]
+            session: Default::default(),
             package: self.clone(),
             directory: destination,
             edition: self.edition()?,
@@ -251,6 +255,7 @@ impl Sources {
                 target: self.target.clone(),
                 directory: self.directory.clone(),
                 file: path.strip_prefix(&self.directory)?.into(),
+                session: self.session.clone(),
             });
             s
         };
@@ -299,4 +304,5 @@ pub(crate) struct Input {
     pub target: Option<Target>,
     pub directory: PathBuf,
     pub file: PathBuf,
+    pub session: crate::expand::cargo::Session,
 }

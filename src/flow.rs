@@ -744,6 +744,7 @@ impl Analysis {
             {
                 macros.binding_names(source, location, first.text_range(), &mut names)?;
             }
+            macros.finish();
             (macros, names)
         };
         Ok(Self {
