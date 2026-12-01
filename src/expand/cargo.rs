@@ -23,7 +23,7 @@ pub(crate) struct Site {
     pub module: String,
     pub conditions: Predicate,
     file: VfsPath,
-    files: Rc<[File]>,
+    pub(crate) files: Rc<[File]>,
 }
 
 impl PartialEq for Site {

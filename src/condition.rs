@@ -97,7 +97,6 @@ impl Predicate {
     }
 }
 
-#[cfg(feature = "expand")]
 pub(crate) fn has_attribute(
     site: &crate::source::Location,
     decl: &crate::source::Location,

@@ -74,6 +74,15 @@ pub(super) fn choose(rows: &[(&Analysis, String)]) -> Option<String> {
     if choices.is_empty() {
         return Some(last.clone());
     }
+    let root = rows
+        .first()
+        .map(|(a, _)| if a.root.is_empty() { "::core" } else { a.root })?;
+    if rows
+        .iter()
+        .any(|(a, _)| (if a.root.is_empty() { "::core" } else { a.root }) != root)
+    {
+        return None;
+    }
     let cases = rows.iter().map(|(a, _)| *a).collect::<Vec<_>>();
     let mut arms = Vec::new();
     for s in choices {
@@ -83,7 +92,7 @@ pub(super) fn choose(rows: &[(&Analysis, String)]) -> Option<String> {
         arms.push(format!("{g} => {{ {s} }}"));
     }
     arms.push(format!("_ => {{ {last} }}"));
-    Some(format!("::core::cfg_select!({})", arms.join(", ")))
+    Some(format!("{root}::cfg_select!({})", arms.join(", ")))
 }
 
 impl Contract {
@@ -134,6 +143,15 @@ impl Contract {
                 if !uses.contains(u) {
                     uses.push(u.clone());
                 }
+            }
+        }
+        if !common.exits.is_empty() || common.container.is_some() {
+            for a in cases {
+                let r = if a.root.is_empty() { "::core" } else { a.root };
+                if !common.root.is_empty() && common.root != r {
+                    return Err("standard library root path depends on cfg in Rust 2015".into());
+                }
+                common.root = r;
             }
         }
         for u in uses {

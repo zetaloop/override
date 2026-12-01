@@ -372,34 +372,94 @@ enum Container {
 }
 
 impl Container {
-    fn of(source: &Source, location: &Location) -> Result<Self> {
+    fn of(source: &Source, location: &Location, root: &str) -> Result<Self> {
         let ty = return_type(location)
             .ok_or("propagation requires the enclosing return type declaration")?;
         let (name, arguments) = resolve::type_shape(source, location, &ty)?;
         match (name.as_str(), arguments.as_slice()) {
-            ("core::result::Result" | "std::result::Result", [_, error]) => Ok(Self::Result(error.clone())),
+            ("core::result::Result" | "std::result::Result", [_, error]) => {
+                Ok(Self::Result(error.clone()))
+            }
+            ("core::fmt::Result" | "std::fmt::Result" | "alloc::fmt::Result", []) => {
+                Ok(Self::Result(format!("{root}::fmt::Error")))
+            }
+            ("std::io::Result", [_]) => Ok(Self::Result("::std::io::Error".to_owned())),
+            ("std::thread::Result", [_]) => Ok(Self::Result(format!(
+                "::std::boxed::Box<dyn {root}::any::Any + {root}::marker::Send + 'static>"
+            ))),
             ("core::option::Option" | "std::option::Option", [_]) => Ok(Self::Option),
-            ("core::ops::ControlFlow" | "std::ops::ControlFlow" | "core::ops::control_flow::ControlFlow", [exit, ..]) => Ok(Self::ControlFlow(exit.clone())),
-            _ => Err(format!("cannot propagate through `{ty}`; supply its Result, Option or ControlFlow declaration").into()),
+            (
+                "core::ops::ControlFlow"
+                | "std::ops::ControlFlow"
+                | "core::ops::control_flow::ControlFlow",
+                [exit, ..],
+            ) => Ok(Self::ControlFlow(exit.clone())),
+            _ => Err(format!(
+                "cannot propagate through `{ty}`; supply its Result, Option or ControlFlow declaration"
+            )
+            .into()),
         }
     }
 
-    fn ty(&self, output: &str) -> String {
+    fn ty(&self, root: &str, output: &str) -> String {
         match self {
-            Self::Result(error) => format!("::core::result::Result<{output}, {error}>"),
-            Self::Option => format!("::core::option::Option<{output}>"),
-            Self::ControlFlow(exit) => format!("::core::ops::ControlFlow<{exit}, {output}>"),
+            Self::Result(error) => format!("{root}::result::Result<{output}, {error}>"),
+            Self::Option => format!("{root}::option::Option<{output}>"),
+            Self::ControlFlow(exit) => format!("{root}::ops::ControlFlow<{exit}, {output}>"),
         }
     }
 
-    fn wrap(&self, value: &str) -> String {
+    fn wrap(&self, root: &str, value: &str) -> String {
         let constructor = match self {
-            Self::Result(_) => "::core::result::Result::Ok",
-            Self::Option => "::core::option::Option::Some",
-            Self::ControlFlow(_) => "::core::ops::ControlFlow::Continue",
+            Self::Result(_) => "result::Result::Ok",
+            Self::Option => "option::Option::Some",
+            Self::ControlFlow(_) => "ops::ControlFlow::Continue",
         };
-        format!("{constructor}({value})")
+        format!("{root}::{constructor}({value})")
     }
+}
+
+fn std_root(source: &Source, location: &Location) -> &'static str {
+    if source.edition >= ra_ap_syntax::Edition::Edition2018 {
+        return "::core";
+    }
+    #[cfg(all(feature = "build", feature = "expand"))]
+    let crate_root = location
+        .world
+        .as_ref()
+        .and_then(|w| w.site.as_ref())
+        .and_then(|site| {
+            let f = site.files.iter().find(|f| f.module.is_empty())?;
+            let mut root = Location::root(f.syntax.clone(), site.edition);
+            root.world = location.world.clone();
+            Some(root)
+        })
+        .or_else(|| source.roots().find(|r| r.module.is_empty()));
+    #[cfg(not(all(feature = "build", feature = "expand")))]
+    let crate_root = source.roots().find(|r| r.module.is_empty());
+    let Some(crate_root) = crate_root else {
+        return "::std";
+    };
+    let no_std = crate::condition::has_attribute(
+        location,
+        &crate_root,
+        |meta| matches!(meta, ast::Meta::PathMeta(m) if m.path().is_some_and(|p| p.to_string() == "no_std")),
+    );
+    if no_std {
+        return "::core";
+    }
+    let extern_core = crate_root
+        .node
+        .children()
+        .filter_map(ast::ExternCrate::cast)
+        .any(|ext| {
+            crate_root.available(ext.syntax())
+                && ext.rename().map_or_else(
+                    || ext.name_ref().is_some_and(|n| n.text() == "core"),
+                    |r| r.name().is_some_and(|n| n.text() == "core"),
+                )
+        });
+    if extern_core { "::core" } else { "::std" }
 }
 
 pub(crate) struct Transformed {
@@ -446,6 +506,7 @@ pub(crate) struct Analysis {
     bindings: Vec<(String, ast::Pat)>,
     facts: std::collections::BTreeMap<String, bool>,
     world: Option<std::rc::Rc<crate::condition::Case>>,
+    root: &'static str,
     #[cfg(feature = "expand")]
     names: HashSet<String>,
     direct: bool,
@@ -546,11 +607,12 @@ impl Analysis {
             macros,
             !direct,
         )?;
+        let root = std_root(source, location);
         let container = if !tries.is_empty() && options.propagate {
             let [target] = tries.as_slice() else {
                 return Err("selected region has several external return contexts".into());
             };
-            Some(Container::of(source, target)?)
+            Some(Container::of(source, target, root)?)
         } else {
             None
         };
@@ -692,6 +754,7 @@ impl Analysis {
         Ok(Self {
             facts,
             world: source.world.clone(),
+            root,
             #[cfg(feature = "expand")]
             macros,
             jumps,
@@ -898,22 +961,23 @@ impl Analysis {
                 _ => make::expr_tuple(values).to_string(),
             };
         }
+        let root = contract.root();
         let mut call = call.to_string();
         if !exits.is_empty() {
             let ty = &contract.ty;
-            output = format!("::core::ops::ControlFlow<{ty}, {output}>");
-            value = format!("::core::ops::ControlFlow::Continue({value})");
+            output = format!("{root}::ops::ControlFlow<{ty}, {output}>");
+            value = format!("{root}::ops::ControlFlow::Continue({value})");
         }
         if let Some(container) = container {
-            output = container.ty(&output);
-            value = container.wrap(&value);
+            output = container.ty(root, &output);
+            value = container.wrap(root, &value);
             call.push('?');
         }
         let mut fresh = contract.names.bindings();
         let val = fresh("value");
         if !exits.is_empty() {
             let mut arms = vec![format!(
-                "::core::ops::ControlFlow::Continue({val}) => {val}"
+                "{root}::ops::ControlFlow::Continue({val}) => {val}"
             )];
             for exit in exits {
                 let binding = exit.ty.as_ref().map(|_| val.as_str());
@@ -930,7 +994,7 @@ impl Analysis {
                     "()".to_owned()
                 };
                 arms.push(format!(
-                    "{}::core::ops::ControlFlow::Break({pattern}) => {}",
+                    "{}{root}::ops::ControlFlow::Break({pattern}) => {}",
                     exit.guard,
                     exit.action.expression(binding)
                 ));
@@ -1071,6 +1135,7 @@ impl Exit {
 
 #[derive(Default)]
 pub(crate) struct Contract {
+    root: &'static str,
     name: String,
     ty: String,
     exits: Vec<Exit>,
@@ -1080,6 +1145,14 @@ pub(crate) struct Contract {
 }
 
 impl Contract {
+    fn root(&self) -> &'static str {
+        if self.root.is_empty() {
+            "::core"
+        } else {
+            self.root
+        }
+    }
+
     fn wrap_exit(&self, exit: &Exit, operand: &str) -> String {
         let value = if self.exits.len() == 1 {
             operand.into()
@@ -1091,10 +1164,11 @@ impl Contract {
                 variant
             }
         };
-        let jump = format!("::core::ops::ControlFlow::Break({value})");
+        let root = self.root();
+        let jump = format!("{root}::ops::ControlFlow::Break({value})");
         self.container
             .as_ref()
-            .map_or_else(|| jump.clone(), |c| c.wrap(&jump))
+            .map_or_else(|| jump.clone(), |c| c.wrap(root, &jump))
     }
 }
 
