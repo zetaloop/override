@@ -222,6 +222,7 @@ impl Exits {
                 self.macros.parents(view),
                 bound,
                 self.macros.source_range(view, node.text_range()),
+                self.macros.scope(),
             )?;
         }
         if let Some(call) = ast::MacroCall::cast(node.clone()) {
@@ -603,7 +604,7 @@ impl Analysis {
             location,
             region,
             if split { &outside } else { &[] },
-            Imports::new(source, &scope, signature)?,
+            Imports::new(source, &scope, signature, &mut macros)?,
             macros,
             !direct,
         )?;
@@ -738,16 +739,10 @@ impl Analysis {
         let (macros, names) = {
             let mut macros = macros;
             let mut names = HashSet::new();
-            if (options.control_flow || !bindings.is_empty())
+            if (options.control_flow || (!bindings.is_empty() && has_tail_value(region)))
                 && let Some(first) = region.first()
             {
-                macros.binding_names(
-                    source,
-                    location,
-                    first.text_range(),
-                    imports.scope.as_ref(),
-                    &mut names,
-                )?;
+                macros.binding_names(source, location, first.text_range(), &mut names)?;
             }
             (macros, names)
         };
@@ -940,11 +935,7 @@ impl Analysis {
             .tail_expr()
             .map(|expression| fragment::indent(expression.syntax(), "").to_string())
             .unwrap_or_else(|| "()".to_owned());
-        let result = region
-            .iter()
-            .rfind(|element| !element.kind().is_trivia())
-            .and_then(SyntaxElement::as_node)
-            .is_some_and(|node| ast::Expr::can_cast(node.kind()) && !diverges(node));
+        let result = has_tail_value(region);
         if !bindings.is_empty() {
             let mut values = Vec::new();
             if result {
@@ -1062,6 +1053,14 @@ impl Analysis {
             declaration,
         })
     }
+}
+
+pub(super) fn has_tail_value(region: &[SyntaxElement]) -> bool {
+    region
+        .iter()
+        .rfind(|element| !element.kind().is_trivia())
+        .and_then(SyntaxElement::as_node)
+        .is_some_and(|node| ast::Expr::can_cast(node.kind()) && !diverges(node))
 }
 
 fn diverges(node: &SyntaxNode) -> bool {

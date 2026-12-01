@@ -17,7 +17,6 @@ pub(crate) struct Imports {
     pub(super) destination: Location,
     pub uses: Vec<String>,
     pub has_locals: bool,
-    pub(super) scope: Option<crate::expand::Scope>,
     pub caller: Option<TextRange>,
     caller_leaves: HashSet<TextRange>,
     helper_leaves: HashSet<TextRange>,
@@ -30,7 +29,12 @@ pub(crate) struct Reference {
 }
 
 impl Imports {
-    pub fn new(source: &crate::Source, moved: &Location, signature: &ast::Fn) -> Result<Self> {
+    pub fn new(
+        source: &crate::Source,
+        moved: &Location,
+        signature: &ast::Fn,
+        macros: &mut crate::expand::Macros,
+    ) -> Result<Self> {
         let owner = moved
             .ancestors()
             .into_iter()
@@ -46,16 +50,17 @@ impl Imports {
                         .is_some_and(|p| ast::StmtList::can_cast(p.kind()))
             })
             .any(|n| !moved.contains(&destination.at(n)));
-        let scope = owner
+        let has_macro_scope = if owner
             .syntax()
             .descendants()
             .any(|n| ast::MacroCall::can_cast(n.kind()))
-            .then(|| crate::expand::Scope::new(source, &destination))
-            .transpose()?
-            .flatten();
-        let has_locals = has_locals || scope.is_some();
+        {
+            macros.load_scope(source, &destination)?
+        } else {
+            false
+        };
+        let has_locals = has_locals || has_macro_scope;
         Ok(Self {
-            scope,
             moved: moved.clone(),
             destination,
             uses: Vec::new(),
@@ -77,12 +82,9 @@ impl Imports {
         at: TextRange,
         name: &str,
         namespace: Namespace,
+        scope: Option<&crate::expand::Scope>,
     ) -> Result<bool> {
-        let Some(found) = self
-            .scope
-            .as_ref()
-            .and_then(|s| s.reference(at, name, namespace))
-        else {
+        let Some(found) = scope.and_then(|s| s.reference(at, name, namespace)) else {
             return Ok(false);
         };
         if let Some(call) = found.expansion {
@@ -150,6 +152,7 @@ impl Imports {
         parents: impl Iterator<Item = &'a Location> + Clone,
         explicit: Option<&resolve::method::Target>,
         origin: Option<ra_ap_syntax::TextRange>,
+        scope: Option<&crate::expand::Scope>,
     ) -> Result<()> {
         if let Some(tree) = ast::UseTree::cast(at.node.clone()) {
             if tree.use_tree_list().is_none() && !self.direct_leaf(&tree) {
@@ -160,12 +163,12 @@ impl Imports {
         {
             let path = call.path().ok_or("macro call has no path")?;
             let name = resolve::path_name(&path);
-            if let Some(pos) = origin.and_then(|r| self.scope.as_ref()?.macro_declaration(r)) {
+            if let Some(pos) = origin.and_then(|r| scope?.macro_declaration(r)) {
                 self.check_declaration(&name, pos)?;
             }
             if path.as_single_name_ref().is_none()
                 || match origin {
-                    Some(r) => !self.query(definitions, r, &name, Namespace::Macro)?,
+                    Some(r) => !self.query(definitions, r, &name, Namespace::Macro, scope)?,
                     None => true,
                 }
             {
@@ -182,7 +185,7 @@ impl Imports {
             let name = resolve::path_name(&path);
             if path.as_single_name_ref().is_none()
                 || match origin {
-                    Some(r) => !self.query(definitions, r, &name, namespace)?,
+                    Some(r) => !self.query(definitions, r, &name, namespace, scope)?,
                     None => true,
                 }
             {
@@ -208,7 +211,7 @@ impl Imports {
         } else if let Some(call) = ast::MethodCallExpr::cast(at.node.clone()) {
             let name = call.name_ref().ok_or("method call has no name")?;
             let imports: Vec<_> = origin
-                .zip(self.scope.as_ref())
+                .zip(scope)
                 .into_iter()
                 .flat_map(|(r, s)| s.imports(r, name.text()))
                 .filter_map(|(r, t)| {

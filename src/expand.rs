@@ -181,28 +181,39 @@ impl Macros {
         self.graph.as_ref()
     }
 
+    pub fn scope(&self) -> Option<&Scope> {
+        self.graph.as_ref().map(|g| &g.scope)
+    }
+
+    pub fn load_scope(&mut self, source: &Source, at: &Location) -> Result<bool> {
+        if self.graph.is_none() {
+            self.graph = scope::CallGraph::for_source(source, at)?;
+        }
+        Ok(self.graph.is_some())
+    }
+
+    fn ensure_mounted_graph(&mut self, source: &Source, at: &Location) -> Result<()> {
+        #[cfg(feature = "build")]
+        let mounted = source.input.is_some();
+        #[cfg(not(feature = "build"))]
+        let mounted = false;
+        if self.graph.is_none() && (mounted || !source.dependencies.is_empty()) {
+            self.graph = scope::CallGraph::for_source(source, at)?;
+        }
+        Ok(())
+    }
+
     pub fn binding_names(
         &mut self,
         source: &Source,
         at: &Location,
         range: TextRange,
-        local: Option<&Scope>,
         names: &mut HashSet<String>,
     ) -> Result<()> {
-        #[cfg(feature = "build")]
-        if self.graph.is_none() && source.input.is_some() {
-            self.graph = scope::CallGraph::for_source(source, at)?;
-        }
-        #[cfg(not(feature = "build"))]
-        let _ = source;
-        let scope = if let Some(graph) = &self.graph {
+        self.ensure_mounted_graph(source, at)?;
+        if let Some(graph) = &self.graph {
             graph.binding_names(at, names);
-            Some(&graph.scope)
-        } else {
-            local
-        };
-        if let Some(scope) = scope {
-            scope.names_at(
+            graph.scope.names_at(
                 std::iter::once(range).chain(self.calls.iter().map(|c| c.site.range())),
                 names,
             );
@@ -413,13 +424,7 @@ impl Macros {
             )
             .into());
         }
-        #[cfg(feature = "build")]
-        let mounted = source.input.is_some();
-        #[cfg(not(feature = "build"))]
-        let mounted = false;
-        if self.graph.is_none() && (mounted || !source.dependencies.is_empty()) {
-            self.graph = scope::CallGraph::for_source(source, at)?;
-        }
+        self.ensure_mounted_graph(source, at)?;
         let graph_parent = parent.checked_sub(1).and_then(|i| self.views[i].graph_call);
         let hit = self.graph.as_ref().and_then(|g| {
             g.binding(
@@ -547,7 +552,13 @@ impl Macros {
                     return Ok(());
                 };
                 if let Some(r) = input_range
-                    && imports.query(&self.definitions, r, name, Namespace::Value)?
+                    && imports.query(
+                        &self.definitions,
+                        r,
+                        name,
+                        Namespace::Value,
+                        self.graph.as_ref().map(|g| &g.scope),
+                    )?
                 {
                     return Ok(());
                 }

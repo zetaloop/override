@@ -29,9 +29,6 @@ impl Scope {
         let call = ast::MacroCall::cast(calls[0].node.clone()).unwrap();
         Err(format!("resolving block-local function `{name}` depends on `{}!` at {:?}; enable the `expand` feature",call.path().ok_or("macro call has no path")?,calls[0].range()).into())
     }
-    pub fn new(_: &Source, _: &Location) -> Result<Option<Self>> {
-        Ok(None)
-    }
     pub fn reference(
         &self,
         _: ra_ap_syntax::TextRange,
@@ -43,6 +40,12 @@ impl Scope {
 }
 
 impl Macros {
+    pub fn scope(&self) -> Option<&Scope> {
+        None
+    }
+    pub fn load_scope(&mut self, _: &Source, _: &Location) -> Result<bool> {
+        Ok(false)
+    }
     pub fn exposes_declarations(
         &mut self,
         _: &Source,

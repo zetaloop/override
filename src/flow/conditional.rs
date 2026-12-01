@@ -99,6 +99,7 @@ impl Contract {
     fn from_cases(
         source: &crate::Source,
         signature: &ast::Fn,
+        region: &[ra_ap_syntax::SyntaxElement],
         cases: &[&Analysis],
     ) -> Result<Self> {
         use ra_ap_syntax::AstNode;
@@ -201,7 +202,9 @@ impl Contract {
             common.ty =
                 choose(&types).ok_or("exit value types cannot be distinguished by a caller cfg")?;
         }
-        if !common.exits.is_empty() || cases.iter().any(|a| !a.bindings.is_empty()) {
+        if !common.exits.is_empty()
+            || (super::has_tail_value(region) && cases.iter().any(|a| !a.bindings.is_empty()))
+        {
             common.names.sources(source);
             common.names.collect(signature.syntax());
             for u in &common.uses {
@@ -302,12 +305,12 @@ impl Selected<'_> {
             .collect::<Vec<_>>();
         if cases.is_empty() {
             let a = Analysis::new(self.source, &self.location, &region, &signature, &self.flow)?;
-            let common = Contract::from_cases(self.source, &signature, &[&a])?;
+            let common = Contract::from_cases(self.source, &signature, &region, &[&a])?;
             let writes = common.writes(self.source, &signature, &[&a])?;
             return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
         }
         let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
-        let common = Contract::from_cases(self.source, &signature, &analyses)?;
+        let common = Contract::from_cases(self.source, &signature, &region, &analyses)?;
         let writes = common.writes(self.source, &signature, &analyses)?;
         let mut output = None;
         for (facts, a) in cases {

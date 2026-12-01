@@ -388,6 +388,30 @@ impl Inventory {
         use ast::{HasAttrs, HasName};
         use ra_ap_syntax::SyntaxKind;
         for node in root.descendants() {
+            if !matches!(
+                node.kind(),
+                SyntaxKind::MACRO_RULES
+                    | SyntaxKind::MACRO_DEF
+                    | SyntaxKind::EXTERN_CRATE
+                    | SyntaxKind::USE_TREE
+                    | SyntaxKind::MODULE
+                    | SyntaxKind::STRUCT
+                    | SyntaxKind::ENUM
+                    | SyntaxKind::UNION
+                    | SyntaxKind::TRAIT
+                    | SyntaxKind::TYPE_ALIAS
+                    | SyntaxKind::FN
+                    | SyntaxKind::CONST
+                    | SyntaxKind::STATIC
+                    | SyntaxKind::VARIANT
+            ) {
+                continue;
+            }
+            if node.kind() == SyntaxKind::USE_TREE
+                && ast::UseTree::cast(node.clone()).is_none_or(|u| u.use_tree_list().is_some())
+            {
+                continue;
+            }
             let mut mods = node
                 .ancestors()
                 .skip(1)
@@ -540,11 +564,13 @@ impl Observer<'_> {
     }
 
     fn observe_exported_macros(&self, unit: usize, name: &str) {
+        if name == "*" {
+            return;
+        }
         let inv = &self.graph.inventory[unit];
+        let target = crate::resolve::ident(name);
         for e in &inv.entries {
-            if e.exported
-                && (name == "*" || crate::resolve::ident(&e.name) == crate::resolve::ident(name))
-            {
+            if e.exported && crate::resolve::ident(&e.name) == target {
                 let _ = self.entry_active(&inv.owner, e);
             }
         }
@@ -729,18 +755,20 @@ impl Observer<'_> {
             }
         }
 
-        for e in &inv.entries {
-            if e.module != scope_mod || e.local.as_deref() != local_fn || e.import.is_some() {
-                continue;
-            }
-            if seg != "*" && crate::resolve::ident(&e.name) != seg_id {
-                continue;
-            }
-            if ns.is_some() && e.namespace != ns {
-                continue;
-            }
-            if self.entry_active(&inv.owner, e) && e.namespace == Some(Namespace::Type) {
-                explicit_type = true;
+        if seg != "*" {
+            for e in &inv.entries {
+                if e.module != scope_mod || e.local.as_deref() != local_fn || e.import.is_some() {
+                    continue;
+                }
+                if crate::resolve::ident(&e.name) != seg_id {
+                    continue;
+                }
+                if ns.is_some() && e.namespace != ns {
+                    continue;
+                }
+                if self.entry_active(&inv.owner, e) && e.namespace == Some(Namespace::Type) {
+                    explicit_type = true;
+                }
             }
         }
 
