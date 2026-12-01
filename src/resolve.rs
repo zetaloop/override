@@ -1752,27 +1752,68 @@ fn nominal_types(source: &Source, usage: &Location, text: &str) -> Vec<Location>
 }
 
 #[cfg(feature = "expand")]
+pub(crate) type GlobExclusion<'a> = &'a dyn Fn(&Location, &str, Namespace, &[ast::UseTree]) -> bool;
+
+#[cfg(feature = "expand")]
 fn builtin_path(
     defs: &[Location],
     site: &Location,
     namespace: Namespace,
     name: &str,
+    excludes_globs: GlobExclusion<'_>,
 ) -> Option<String> {
     let bindings = symbol::lookup(defs, site, name, Some(namespace), &mut HashSet::new());
     let path = match bindings.as_slice() {
         [] if !name.contains("::") => name,
         [b] if b.unresolved.is_some() && b.imports.is_empty() && !name.contains("::") => name,
-        [b] => b.unresolved.as_deref()?,
+        [b] if name.contains("::") || b.unresolved_glob().is_none() => b.unresolved.as_deref()?,
+        _ if !name.contains("::") => {
+            let globs = bindings
+                .iter()
+                .map(symbol::Binding::unresolved_glob)
+                .collect::<Option<Vec<_>>>()?;
+            let non_stdlib: Vec<_> = globs
+                .into_iter()
+                .filter(|g| {
+                    let target = symbol::import_target(g);
+                    let root = target
+                        .trim_start_matches("::")
+                        .split("::")
+                        .next()
+                        .unwrap_or("");
+                    !matches!(root, "core" | "std" | "alloc")
+                })
+                .collect();
+            if non_stdlib.is_empty() || excludes_globs(site, name, namespace, &non_stdlib) {
+                name
+            } else if let [b] = bindings.as_slice() {
+                b.unresolved.as_deref()?
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
     Some(path.trim_start_matches("::").replace("r#", ""))
 }
 
 #[cfg(feature = "expand")]
-fn primitive_path(defs: &[Location], site: &Location, path: &ast::Path) -> bool {
+fn primitive_path(
+    defs: &[Location],
+    site: &Location,
+    path: &ast::Path,
+    excludes_globs: GlobExclusion<'_>,
+) -> bool {
     use hir_def::builtin_type::BuiltinType;
     path.segment().and_then(|s| s.generic_arg_list()).is_none()
-        && builtin_path(defs, site, Namespace::Type, &path_name(path)).is_some_and(|raw| {
+        && builtin_path(
+            defs,
+            site,
+            Namespace::Type,
+            &path_name(path),
+            excludes_globs,
+        )
+        .is_some_and(|raw| {
             let name = raw
                 .strip_prefix("core::primitive::")
                 .or_else(|| raw.strip_prefix("std::primitive::"))
@@ -1783,11 +1824,24 @@ fn primitive_path(defs: &[Location], site: &Location, path: &ast::Path) -> bool 
 }
 
 #[cfg(feature = "expand")]
-fn direct_marker(defs: &[Location], site: &Location, path: &ast::Path) -> Option<&'static str> {
+fn direct_marker(
+    defs: &[Location],
+    site: &Location,
+    path: &ast::Path,
+    excludes_globs: GlobExclusion<'_>,
+) -> Option<&'static str> {
     if path.segment().and_then(|s| s.generic_arg_list()).is_some() {
         return None;
     }
-    match builtin_path(defs, site, Namespace::Type, &path_name(path))?.as_str() {
+    match builtin_path(
+        defs,
+        site,
+        Namespace::Type,
+        &path_name(path),
+        excludes_globs,
+    )?
+    .as_str()
+    {
         "Copy" | "core::marker::Copy" | "std::marker::Copy" => Some("Copy"),
         "Clone" | "core::clone::Clone" | "std::clone::Clone" => Some("Clone"),
         "Sized" | "core::marker::Sized" | "std::marker::Sized" => Some("Sized"),
@@ -1800,10 +1854,11 @@ fn implies_copy_bound(
     defs: &[Location],
     site: &Location,
     path: &ast::Path,
+    excludes_globs: GlobExclusion<'_>,
     seen: &mut Vec<Location>,
 ) -> bool {
     use ra_ap_syntax::ast::HasTypeBounds;
-    if direct_marker(defs, site, path) == Some("Copy") {
+    if direct_marker(defs, site, path, excludes_globs) == Some("Copy") {
         return true;
     }
     let bindings = symbol::lookup(
@@ -1832,13 +1887,20 @@ fn implies_copy_bound(
                         ast::Type::PathType(pt) => pt.path(),
                         _ => None,
                     })
-                    .is_some_and(|p| implies_copy_bound(defs, &b.declaration, &p, seen))
+                    .is_some_and(|p| {
+                        implies_copy_bound(defs, &b.declaration, &p, excludes_globs, seen)
+                    })
         })
     })
 }
 
 #[cfg(feature = "expand")]
-fn type_param_is_copy(defs: &[Location], site: &Location, param_decl: &Location) -> bool {
+fn type_param_is_copy(
+    defs: &[Location],
+    site: &Location,
+    param_decl: &Location,
+    excludes_globs: GlobExclusion<'_>,
+) -> bool {
     use ra_ap_syntax::ast::HasTypeBounds;
     let check_bounds = |at: &Location, list: Option<ast::TypeBoundList>| {
         list.is_some_and(|l| {
@@ -1850,7 +1912,9 @@ fn type_param_is_copy(defs: &[Location], site: &Location, param_decl: &Location)
                             ast::Type::PathType(pt) => pt.path(),
                             _ => None,
                         })
-                        .is_some_and(|p| implies_copy_bound(defs, at, &p, &mut Vec::new()))
+                        .is_some_and(|p| {
+                            implies_copy_bound(defs, at, &p, excludes_globs, &mut Vec::new())
+                        })
             })
         })
     };
@@ -1895,33 +1959,38 @@ fn type_param_is_copy(defs: &[Location], site: &Location, param_decl: &Location)
 }
 
 #[cfg(feature = "expand")]
-fn same_resolved_type(defs: &[Location], left: &ScopedType, right: &ScopedType) -> bool {
+fn same_resolved_type(
+    defs: &[Location],
+    left: &ScopedType,
+    right: &ScopedType,
+    excludes_globs: GlobExclusion<'_>,
+) -> bool {
     let l = ScopedType::resolve(defs, left);
     let r = ScopedType::resolve(defs, right);
     match (&l.ty, &r.ty) {
         (ast::Type::ParenType(a), _) => a
             .ty()
-            .is_some_and(|ia| same_resolved_type(defs, &l.child(ia), &r)),
+            .is_some_and(|ia| same_resolved_type(defs, &l.child(ia), &r, excludes_globs)),
         (_, ast::Type::ParenType(b)) => b
             .ty()
-            .is_some_and(|ib| same_resolved_type(defs, &l, &r.child(ib))),
+            .is_some_and(|ib| same_resolved_type(defs, &l, &r.child(ib), excludes_globs)),
         (ast::Type::RefType(a), ast::Type::RefType(b)) => {
             a.mut_token().is_some() == b.mut_token().is_some()
-                && a.ty()
-                    .zip(b.ty())
-                    .is_some_and(|(ia, ib)| same_resolved_type(defs, &l.child(ia), &r.child(ib)))
+                && a.ty().zip(b.ty()).is_some_and(|(ia, ib)| {
+                    same_resolved_type(defs, &l.child(ia), &r.child(ib), excludes_globs)
+                })
         }
         (ast::Type::PtrType(a), ast::Type::PtrType(b)) => {
             a.mut_token().is_some() == b.mut_token().is_some()
-                && a.ty()
-                    .zip(b.ty())
-                    .is_some_and(|(ia, ib)| same_resolved_type(defs, &l.child(ia), &r.child(ib)))
+                && a.ty().zip(b.ty()).is_some_and(|(ia, ib)| {
+                    same_resolved_type(defs, &l.child(ia), &r.child(ib), excludes_globs)
+                })
         }
         (ast::Type::TupleType(a), ast::Type::TupleType(b)) => {
             a.fields().count() == b.fields().count()
-                && a.fields()
-                    .zip(b.fields())
-                    .all(|(fa, fb)| same_resolved_type(defs, &l.child(fa), &r.child(fb)))
+                && a.fields().zip(b.fields()).all(|(fa, fb)| {
+                    same_resolved_type(defs, &l.child(fa), &r.child(fb), excludes_globs)
+                })
         }
         (ast::Type::PathType(pa), ast::Type::PathType(pb)) => {
             let (Some(path_a), Some(path_b)) = (pa.path(), pb.path()) else {
@@ -1953,7 +2022,7 @@ fn same_resolved_type(defs: &[Location], left: &ScopedType, right: &ScopedType) 
                                             (
                                                 GenericBinding::Type(ta),
                                                 GenericBinding::Type(tb),
-                                            ) => same_resolved_type(defs, ta, tb),
+                                            ) => same_resolved_type(defs, ta, tb, excludes_globs),
                                             (
                                                 GenericBinding::Const(a),
                                                 GenericBinding::Const(b),
@@ -1976,8 +2045,8 @@ fn same_resolved_type(defs: &[Location], left: &ScopedType, right: &ScopedType) 
                             .segment()
                             .and_then(|s| s.generic_arg_list())
                             .is_none()
-                        && primitive_path(defs, &l.site, &path_a)
-                        && primitive_path(defs, &r.site, &path_b)
+                        && primitive_path(defs, &l.site, &path_a, excludes_globs)
+                        && primitive_path(defs, &r.site, &path_b, excludes_globs)
                         && path_a
                             .segment()
                             .and_then(|s| s.name_ref())
@@ -2009,9 +2078,14 @@ fn active_at(site: &Location, loc: &Location) -> bool {
 }
 
 #[cfg(feature = "expand")]
-fn has_derive_copy(defs: &[Location], site: &Location, decl: &Location) -> bool {
+fn has_derive_copy(
+    defs: &[Location],
+    site: &Location,
+    decl: &Location,
+    excludes_globs: GlobExclusion<'_>,
+) -> bool {
     let standard = |path: &str, item: &str, module: &str| {
-        builtin_path(defs, decl, Namespace::Macro, path).is_some_and(|path| {
+        builtin_path(defs, decl, Namespace::Macro, path, excludes_globs).is_some_and(|path| {
             if path == item {
                 return true;
             }
@@ -2054,6 +2128,7 @@ fn explicit_copy_impl(
     use_site: &Location,
     target_decl: &Location,
     subs: &[(String, GenericBinding)],
+    excludes_globs: GlobExclusion<'_>,
     memo: &mut CopyMemo,
 ) -> bool {
     use ra_ap_syntax::ast::HasTypeBounds;
@@ -2070,7 +2145,7 @@ fn explicit_copy_impl(
         let Some(trait_path) = trait_pt.path() else {
             continue;
         };
-        if direct_marker(defs, imp_loc, &trait_path) != Some("Copy") {
+        if direct_marker(defs, imp_loc, &trait_path, excludes_globs) != Some("Copy") {
             continue;
         }
         let Some(ast::Type::PathType(self_pt)) = imp.self_ty() else {
@@ -2126,7 +2201,7 @@ fn explicit_copy_impl(
                                 let Some(bpath) = bpt.path() else {
                                     continue 'imp;
                                 };
-                                let marker = direct_marker(defs, imp_loc, &bpath);
+                                let marker = direct_marker(defs, imp_loc, &bpath, excludes_globs);
                                 if b.question_mark_token().is_some() {
                                     if marker != Some("Sized") {
                                         continue 'imp;
@@ -2168,7 +2243,7 @@ fn explicit_copy_impl(
                         let Some(bpath) = bpt.path() else {
                             continue 'imp;
                         };
-                        let marker = direct_marker(defs, imp_loc, &bpath);
+                        let marker = direct_marker(defs, imp_loc, &bpath, excludes_globs);
                         if b.question_mark_token().is_some() {
                             if marker != Some("Sized") {
                                 continue 'imp;
@@ -2206,18 +2281,19 @@ fn explicit_copy_impl(
                         && let Some((_, needs_copy)) = imp_params.iter().find(|(n, _)| n == &sname)
                     {
                         if let Some((_, prev)) = matched_params.iter().find(|(n, _)| n == &sname) {
-                            if !same_resolved_type(defs, prev, actual_ty) {
+                            if !same_resolved_type(defs, prev, actual_ty, excludes_globs) {
                                 continue 'imp;
                             }
                         } else {
-                            if *needs_copy && !copy_type_memo(defs, actual_ty, memo) {
+                            if *needs_copy && !copy_type_memo(defs, actual_ty, excludes_globs, memo)
+                            {
                                 continue 'imp;
                             }
                             matched_params.push((sname, actual_ty.clone()));
                         }
                         continue;
                     }
-                    if !same_resolved_type(defs, self_ty, actual_ty) {
+                    if !same_resolved_type(defs, self_ty, actual_ty, excludes_globs) {
                         continue 'imp;
                     }
                 }
@@ -2254,12 +2330,26 @@ fn explicit_copy_impl(
 }
 
 #[cfg(feature = "expand")]
-pub(crate) fn copy_type(defs: &[Location], input: &ScopedType) -> bool {
-    copy_type_memo(defs, input, &mut std::collections::HashMap::new())
+pub(crate) fn copy_type(
+    defs: &[Location],
+    input: &ScopedType,
+    excludes_globs: GlobExclusion<'_>,
+) -> bool {
+    copy_type_memo(
+        defs,
+        input,
+        excludes_globs,
+        &mut std::collections::HashMap::new(),
+    )
 }
 
 #[cfg(feature = "expand")]
-fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) -> bool {
+fn copy_type_memo(
+    defs: &[Location],
+    input: &ScopedType,
+    excludes_globs: GlobExclusion<'_>,
+    memo: &mut CopyMemo,
+) -> bool {
     let cur = ScopedType::resolve(defs, input);
     let key = (
         cur.ty.syntax().clone(),
@@ -2273,18 +2363,18 @@ fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) ->
         ast::Type::PtrType(_) | ast::Type::FnPtrType(_) | ast::Type::NeverType(_) => true,
         ast::Type::ParenType(p) => p
             .ty()
-            .is_some_and(|t| copy_type_memo(defs, &cur.child(t), memo)),
+            .is_some_and(|t| copy_type_memo(defs, &cur.child(t), excludes_globs, memo)),
         ast::Type::TupleType(p) => p
             .fields()
-            .all(|t| copy_type_memo(defs, &cur.child(t), memo)),
+            .all(|t| copy_type_memo(defs, &cur.child(t), excludes_globs, memo)),
         ast::Type::ArrayType(p) => p
             .ty()
-            .is_some_and(|t| copy_type_memo(defs, &cur.child(t), memo)),
+            .is_some_and(|t| copy_type_memo(defs, &cur.child(t), excludes_globs, memo)),
         ast::Type::PathType(path_ty) => {
             let Some(path) = path_ty.path() else {
                 return false;
             };
-            if primitive_path(defs, &cur.site, &path) {
+            if primitive_path(defs, &cur.site, &path, excludes_globs) {
                 true
             } else {
                 let name = path_name(&path);
@@ -2300,38 +2390,42 @@ fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) ->
                         let d = &b.declaration;
                         if d.node.kind() == SyntaxKind::TYPE_PARAM {
                             path.segment().and_then(|s| s.generic_arg_list()).is_none()
-                                && type_param_is_copy(defs, &cur.site, d)
+                                && type_param_is_copy(defs, &cur.site, d, excludes_globs)
                         } else if !matches!(
                             d.node.kind(),
                             SyntaxKind::STRUCT | SyntaxKind::ENUM | SyntaxKind::UNION
                         ) {
                             false
                         } else if let Some(subs) = bind_generics(&cur, d, path_ty) {
-                            let derived = has_derive_copy(defs, &cur.site, d)
+                            let derived = has_derive_copy(defs, &cur.site, d, excludes_globs)
                                 && subs.iter().all(|(_, b)| match b {
                                     GenericBinding::Type(arg_scoped) => {
-                                        copy_type_memo(defs, arg_scoped, memo)
+                                        copy_type_memo(defs, arg_scoped, excludes_globs, memo)
                                     }
                                     GenericBinding::Const(_) | GenericBinding::Lifetime(_) => true,
                                 });
-                            derived || explicit_copy_impl(defs, &cur.site, d, &subs, memo)
+                            derived
+                                || explicit_copy_impl(
+                                    defs,
+                                    &cur.site,
+                                    d,
+                                    &subs,
+                                    excludes_globs,
+                                    memo,
+                                )
                         } else {
                             false
                         }
                     }
-                    _ => {
-                        let raw = bindings
-                            .first()
-                            .and_then(|b| b.unresolved.as_deref())
-                            .unwrap_or(&name)
-                            .trim_start_matches("::");
-                        matches!(
-                            raw,
-                            "PhantomData"
-                                | "core::marker::PhantomData"
-                                | "std::marker::PhantomData"
-                        )
-                    }
+                    _ => builtin_path(defs, &cur.site, Namespace::Type, &name, excludes_globs)
+                        .is_some_and(|raw| {
+                            matches!(
+                                raw.as_str(),
+                                "PhantomData"
+                                    | "core::marker::PhantomData"
+                                    | "std::marker::PhantomData"
+                            )
+                        }),
                 }
             }
         }
@@ -2342,7 +2436,11 @@ fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) ->
 }
 
 #[cfg(feature = "expand")]
-pub(crate) fn lifetime_free_type(defs: &[Location], input: &ScopedType) -> bool {
+pub(crate) fn lifetime_free_type(
+    defs: &[Location],
+    input: &ScopedType,
+    excludes_globs: GlobExclusion<'_>,
+) -> bool {
     let cur = ScopedType::resolve(defs, input);
     match &cur.ty {
         ast::Type::RefType(_) => false,
@@ -2359,7 +2457,9 @@ pub(crate) fn lifetime_free_type(defs: &[Location], input: &ScopedType) -> bool 
                         .filter_map(|e| e.into_token())
                         .any(|tok| tok.text() == name)
                         || match bound {
-                            GenericBinding::Type(st) => lifetime_free_type(defs, st),
+                            GenericBinding::Type(st) => {
+                                lifetime_free_type(defs, st, excludes_globs)
+                            }
                             GenericBinding::Const(_) => true,
                             GenericBinding::Lifetime(s) => s == "'static",
                         }
@@ -2367,14 +2467,16 @@ pub(crate) fn lifetime_free_type(defs: &[Location], input: &ScopedType) -> bool 
         }
         ast::Type::ParenType(p) => p
             .ty()
-            .is_some_and(|t| lifetime_free_type(defs, &cur.child(t))),
-        ast::Type::TupleType(p) => p.fields().all(|t| lifetime_free_type(defs, &cur.child(t))),
+            .is_some_and(|t| lifetime_free_type(defs, &cur.child(t), excludes_globs)),
+        ast::Type::TupleType(p) => p
+            .fields()
+            .all(|t| lifetime_free_type(defs, &cur.child(t), excludes_globs)),
         ast::Type::ArrayType(p) => p
             .ty()
-            .is_some_and(|t| lifetime_free_type(defs, &cur.child(t))),
+            .is_some_and(|t| lifetime_free_type(defs, &cur.child(t), excludes_globs)),
         ast::Type::PathType(path_ty) => path_ty
             .path()
-            .is_some_and(|path| primitive_path(defs, &cur.site, &path)),
+            .is_some_and(|path| primitive_path(defs, &cur.site, &path, excludes_globs)),
         _ => false,
     }
 }

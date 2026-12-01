@@ -169,6 +169,10 @@ impl Macros {
         })
     }
 
+    pub fn graph(&self) -> Option<&CallGraph> {
+        self.graph.as_ref()
+    }
+
     pub fn binding_names(
         &mut self,
         source: &Source,

@@ -244,7 +244,7 @@ fn place_usage(
             }
             Some(ty)
         });
-    if projected_ty.is_some_and(|t| resolve::copy_type(&defs, &t)) {
+    if projected_ty.is_some_and(|t| inspector.is_copy_type(&t)) {
         return Ok(Usage::Shared);
     }
     Err(format!(
@@ -285,6 +285,7 @@ struct Inspector<'a> {
     defs: &'a [Location],
     usage: Usage,
     decls: std::cell::RefCell<Vec<DeclInfo>>,
+    graph: std::cell::RefCell<Option<Option<crate::expand::CallGraph>>>,
 }
 
 impl<'a> Inspector<'a> {
@@ -302,7 +303,49 @@ impl<'a> Inspector<'a> {
             defs,
             usage,
             decls: std::cell::RefCell::new(Vec::new()),
+            graph: std::cell::RefCell::new(None),
         }
+    }
+
+    fn excludes_globs(
+        &self,
+        site: &Location,
+        name: &str,
+        ns: symbol::Namespace,
+        globs: &[ast::UseTree],
+    ) -> bool {
+        let mounted = !self.source.dependencies.is_empty();
+        #[cfg(feature = "build")]
+        let mounted = mounted || self.source.input.is_some();
+        if !mounted {
+            return false;
+        }
+        if self.analysis.world.is_none()
+            && let Some(g) = self.analysis.macros.graph()
+        {
+            return g.excludes_globs(site, name, ns, globs);
+        }
+        let mut slot = self.graph.borrow_mut();
+        let graph = slot.get_or_insert_with(|| {
+            crate::expand::CallGraph::for_source(self.source, &self.call.site)
+                .ok()
+                .flatten()
+        });
+        graph
+            .as_ref()
+            .is_some_and(|g| g.excludes_globs(site, name, ns, globs))
+    }
+
+    fn is_copy_type(&self, ty: &resolve::ScopedType) -> bool {
+        resolve::copy_type(self.defs, ty, &|site, name, ns, globs| {
+            self.excludes_globs(site, name, ns, globs)
+        })
+    }
+
+    fn is_lifetime_free_type(&self, ty: &resolve::ScopedType) -> bool {
+        resolve::lifetime_free_type(self.defs, ty, &|site, name, ns, globs| {
+            self.excludes_globs(site, name, ns, globs)
+        })
     }
 
     fn decl_info(&self, decl: &Location) -> DeclInfo {
@@ -341,8 +384,7 @@ impl<'a> Inspector<'a> {
             {
                 true
             } else {
-                ty.as_ref()
-                    .is_some_and(|t| resolve::copy_type(self.defs, t))
+                ty.as_ref().is_some_and(|t| self.is_copy_type(t))
             }
         };
         let info = DeclInfo {
@@ -354,74 +396,6 @@ impl<'a> Inspector<'a> {
         };
         self.decls.borrow_mut().push(info.clone());
         info
-    }
-
-    fn resolve_globs(&mut self) -> Result<()> {
-        let mounted = !self.source.dependencies.is_empty();
-        #[cfg(feature = "build")]
-        let mounted = mounted || self.source.input.is_some();
-        if !mounted
-            || !self.defs.iter().any(|d| {
-                ast::UseTree::cast(d.node.clone()).is_some_and(|u| u.star_token().is_some())
-            })
-        {
-            return Ok(());
-        }
-        let mut graph = None;
-        for d in self.decls.get_mut() {
-            if d.is_copy {
-                continue;
-            }
-            let Some(ty) = &d.ty else { continue };
-            let ast::Type::PathType(t) = &ty.ty else {
-                continue;
-            };
-            let Some(name) = t.path().and_then(|p| p.as_single_name_ref()) else {
-                continue;
-            };
-            let name = resolve::ident(name.text());
-            if !hir_def::builtin_type::BuiltinType::by_name(&hir_expand::name::Name::new_root(name))
-                .is_some_and(|t| t != hir_def::builtin_type::BuiltinType::Str)
-            {
-                continue;
-            }
-            let candidates = symbol::lookup(
-                self.defs,
-                &ty.site,
-                name,
-                Some(symbol::Namespace::Type),
-                &mut Default::default(),
-            );
-            let Some(globs) = candidates
-                .iter()
-                .map(symbol::Binding::unresolved_glob)
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            if globs.is_empty() {
-                continue;
-            }
-            let graph = match &graph {
-                Some(g) => g,
-                None => {
-                    let Some(g) =
-                        crate::expand::CallGraph::for_source(self.source, &self.call.site)?
-                    else {
-                        break;
-                    };
-                    graph.insert(g)
-                }
-            };
-            if graph.excludes_globs(&ty.site, name, symbol::Namespace::Type, &globs) {
-                d.is_copy = true;
-                d.ty = Some(resolve::ScopedType::new(
-                    &ty.site,
-                    fragment::ty(&format!("::core::primitive::{name}"), ty.site.edition)?,
-                ));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -509,7 +483,7 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
         .into_iter()
         .map(|(_, d)| d)
         .collect::<Vec<_>>();
-    let mut inspector = Inspector::new(source, a, c, &defs, usage);
+    let inspector = Inspector::new(source, a, c, &defs, usage);
     let mut refs = Vec::new();
     for (view, _, at, tree) in a.macros.trees(c.views.clone()) {
         let mut at = at.clone();
@@ -535,7 +509,6 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
                     )
                     && b.declaration.file_root() == &source.root
                 {
-                    inspector.decl_info(&b.declaration);
                     refs.push((
                         view,
                         at.clone(),
@@ -547,7 +520,6 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
             }
         }
     }
-    inspector.resolve_globs()?;
     for (view, at, node, decl, name) in &refs {
         let info = inspector.decl_info(decl);
         let is_owned = inspector.owned_use(*view, at, node)?;
@@ -717,9 +689,7 @@ impl Inspector<'_> {
             .find(|e| e.matches(&jump.action, &jump.target))
             .and_then(|e| e.ty.as_deref())
             .and_then(|s| fragment::ty(s, self.source.edition).ok())
-            .is_some_and(|t| {
-                resolve::lifetime_free_type(self.defs, &resolve::ScopedType::new(&jump.target, t))
-            })
+            .is_some_and(|t| self.is_lifetime_free_type(&resolve::ScopedType::new(&jump.target, t)))
         {
             return false;
         }
@@ -735,7 +705,7 @@ impl Inspector<'_> {
                         && !ast::MethodCallExpr::can_cast(anc.kind())
                 }) && self
                     .expr_type(*step_view, &expr)
-                    .is_some_and(|t| resolve::lifetime_free_type(self.defs, &t))
+                    .is_some_and(|t| self.is_lifetime_free_type(&t))
             })
     }
 
@@ -1216,7 +1186,7 @@ impl Inspector<'_> {
             _ => self
                 .expr_type(view, expr)
                 .or_else(|| resolve::scoped_value_type(self.source, self.defs, site, expr))
-                .is_some_and(|t| resolve::copy_type(self.defs, &t)),
+                .is_some_and(|t| self.is_copy_type(&t)),
         }
     }
 
