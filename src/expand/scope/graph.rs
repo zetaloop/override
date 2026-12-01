@@ -127,6 +127,93 @@ pub(crate) struct CallGraph {
 }
 
 impl CallGraph {
+    pub(crate) fn test_attribute(&self, owner: &str, node: &SyntaxNode, path: &ast::Path) -> bool {
+        use hir_def::resolver::HasResolver;
+        let Some(index) = self.inventory.iter().position(|u| u.owner == owner) else {
+            return false;
+        };
+        let inv = &self.inventory[index];
+        let name = crate::resolve::path_name(path);
+        let root = node.ancestors().last().unwrap();
+        let mut at =
+            Location::root(root.clone(), self.caller.edition(&*self.scope.db)).at(node.clone());
+        at.krate = owner.into();
+        if let Some((m, _, _)) = inv.roots.iter().find(|(_, r, _)| r == &root) {
+            at.module.clone_from(m);
+        }
+        self.observe(index, &name, &at, Some(Namespace::Macro));
+        let db: &Db = &self.scope.db;
+        let Some(path) = ModPath::from_src(db, path.clone(), &mut |_| {
+            span::SyntaxContext::root(at.edition)
+        }) else {
+            return false;
+        };
+        if path
+            .as_ident()
+            .and_then(hir_expand::builtin::find_builtin_attr)
+            .is_some_and(|e| e.is_test())
+        {
+            self.world.sysroot.set(true);
+        }
+        let sema = hir::Semantics::new(db);
+        let krate = self.crates[index];
+        let module = || {
+            if index == 0 && root == self.scope.original {
+                let tree = sema.parse_or_expand(self.scope.file);
+                let n = tree
+                    .covering_element(self.scope.positions.model(node.text_range()))
+                    .ancestors()
+                    .next()?;
+                if let Some(scope) = sema.scope(&n) {
+                    return Some(hir_def::ModuleId::from(scope.module()));
+                }
+            }
+            crate_def_map(db, krate)
+                .modules()
+                .map(|(id, _)| id)
+                .find(|&m| super::module_path(db, m) == crate::resolve::module_path(&at))
+        };
+        let Some(module) = module() else {
+            return false;
+        };
+        let def = module.resolver(db).resolve_path_as_macro_def(
+            db,
+            &path,
+            Some(hir_def::nameres::MacroSubNs::Attr),
+        );
+        if !def.is_some_and(
+            |d| matches!(d.kind,hir_expand::MacroDefKind::BuiltInAttr(_,e) if e.is_test()),
+        ) {
+            return false;
+        }
+        let Some(ident) = path.as_ident() else {
+            return true;
+        };
+        let map = module.def_map(db);
+        if map[module].scope.get(ident).take_macros().is_some() {
+            return true;
+        }
+        // A missing import can shadow an otherwise visible prelude attribute.
+        !map.diagnostics().iter().any(|d| {
+            let hir_def::nameres::diagnostics::DefDiagnosticKind::UnresolvedImport { id, index } =
+                &d.kind
+            else {
+                return false;
+            };
+            if d.in_module != module {
+                return false;
+            }
+            let u = hir_def::src::use_tree_to_ast(db, *id, *index);
+            u.star_token().is_some()
+                || u.rename()
+                    .map_or_else(
+                        || u.path()?.segment()?.name_ref().map(|n| n.to_string()),
+                        |r| r.name().map(|n| n.to_string()),
+                    )
+                    .is_some_and(|n| crate::resolve::ident(&n) == ident.as_str())
+        })
+    }
+
     pub(in super::super) fn is_shared(&self) -> bool {
         self.scope.db.is_shared()
     }

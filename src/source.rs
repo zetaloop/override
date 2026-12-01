@@ -57,6 +57,11 @@ impl Source {
             location.edition = site.edition;
             source.edition = site.edition;
         }
+        case.source.get_or_init(|| {
+            let mut src = self.clone();
+            src.world = None;
+            src
+        });
         (source, location)
     }
 

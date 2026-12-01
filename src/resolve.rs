@@ -421,7 +421,7 @@ fn use_names(tree: &ast::UseTree, prefix: &str, output: &mut Vec<(String, String
     }
 }
 
-fn imports(location: &Location) -> Vec<(String, String)> {
+pub(crate) fn imports(location: &Location) -> Vec<(String, String)> {
     let ancestors = location.ancestors();
     let mut output = Vec::new();
     for ancestor in &ancestors {

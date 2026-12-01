@@ -402,6 +402,7 @@ impl<'a> Modules<'a> {
                 .take_while(|n| n != root)
                 .any(|n| ast::Module::can_cast(n.kind()))
         };
+        let case = Case::default();
         let conditions = |node: &SyntaxNode| {
             under
                 .iter()
@@ -410,8 +411,7 @@ impl<'a> Modules<'a> {
                     node.ancestors()
                         .take_while(|n| n != root)
                         .chain([root.clone()])
-                        .flat_map(|n| n.children().filter_map(ast::Attr::cast))
-                        .filter_map(|a| Predicate::meta(a.meta()?, &mut |s| s)),
+                        .flat_map(|n| case.predicates("", &n)),
                 )
                 .collect::<Vec<_>>()
         };

@@ -1168,7 +1168,13 @@ impl Selected<'_> {
                 contexts
                     .iter()
                     .take_while(|n| *n != scope)
-                    .flat_map(cfg_attributes)
+                    .flat_map(|n| {
+                        location.world.as_ref().map_or_else(
+                            || crate::condition::Case::default().cfg_attributes(&location.krate, n),
+                            |w| w.cfg_attributes(&location.krate, n),
+                        )
+                    })
+                    .map(make::attr_outer)
                     .flat_map(|a| {
                         [
                             a.syntax().clone().into(),
@@ -1378,23 +1384,6 @@ impl Selected<'_> {
         *self.source = source;
         Ok(())
     }
-}
-
-fn cfg_attributes(node: &SyntaxNode) -> impl Iterator<Item = ast::Attr> {
-    fn conditional(meta: ast::Meta) -> Option<ast::Meta> {
-        match meta {
-            ast::Meta::CfgMeta(_) => Some(meta),
-            ast::Meta::CfgAttrMeta(attr) => {
-                let mut inner = attr.metas().filter_map(conditional).peekable();
-                inner.peek()?;
-                Some(make::cfg_attr_meta(attr.cfg_predicate()?, inner).into())
-            }
-            _ => None,
-        }
-    }
-    node.children()
-        .filter_map(ast::Attr::cast)
-        .filter_map(|a| conditional(a.meta()?).map(make::attr_outer))
 }
 
 fn with_attributes(node: SyntaxNode, attrs: Vec<SyntaxElement>) -> SyntaxNode {

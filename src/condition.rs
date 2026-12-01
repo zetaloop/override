@@ -1,8 +1,12 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 use ra_ap_syntax::{AstNode, Edition, SyntaxNode, ast, ast::AstToken};
 
-use crate::{Result, fragment};
+use crate::{Result, Source, fragment, source::Location};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Predicate<T = String> {
@@ -87,6 +91,22 @@ impl<T> Predicate<T> {
 }
 
 impl Predicate {
+    fn text(&self) -> String {
+        match self {
+            Self::Atom(s) => s.clone(),
+            Self::Not(p) => format!("not({})", p.text()),
+            Self::Any(ps) | Self::All(ps) if ps.len() == 1 => ps[0].text(),
+            Self::Any(ps) | Self::All(ps) => format!(
+                "{}({})",
+                if matches!(self, Self::All(_)) {
+                    "all"
+                } else {
+                    "any"
+                },
+                ps.iter().map(Self::text).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
     pub fn parse(text: &str, edition: Edition) -> Result<Self> {
         let tree = fragment::file(&format!("#[cfg({text})] struct S;"), edition)?;
         let meta = fragment::one::<ast::CfgMeta>(&tree)?;
@@ -137,8 +157,10 @@ pub(crate) struct Configuration {
     pub site: Option<Rc<crate::expand::cargo::Site>>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(crate) struct Case {
+    pub source: OnceCell<Source>,
+    attributes: RefCell<HashMap<(String, SyntaxNode), Vec<ast::Meta>>>,
     pub configuration: Configuration,
     pub next: RefCell<Option<Key>>,
     pub requested: Rc<RefCell<std::collections::BTreeSet<Key>>>,
@@ -149,6 +171,12 @@ pub(crate) struct Case {
     pub sites: std::cell::OnceCell<Vec<Rc<crate::expand::cargo::Site>>>,
 }
 
+impl std::fmt::Debug for Case {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.configuration.fmt(f)
+    }
+}
+
 impl std::ops::Deref for Case {
     type Target = Configuration;
     fn deref(&self) -> &Configuration {
@@ -157,6 +185,98 @@ impl std::ops::Deref for Case {
 }
 
 impl Case {
+    fn test_condition(
+        &self,
+        owner: &str,
+        node: &SyntaxNode,
+        path: &ast::Path,
+    ) -> Option<ast::Meta> {
+        let source = self.source.get()?;
+        let context = Configuration {
+            #[cfg(feature = "build")]
+            site: self.site.clone(),
+            ..Default::default()
+        };
+        let rows = Self::each(&[context], |case| {
+            case.requested
+                .borrow_mut()
+                .extend(self.requested.borrow().iter().cloned());
+            let mut source = source.clone();
+            source.world = Some(case.clone());
+            #[cfg(feature = "build")]
+            if let Some(site) = &case.site {
+                source.module.clone_from(&site.module);
+                source.edition = site.edition;
+            }
+            let at = Location::root(source.root.clone(), source.edition);
+            let builtin = crate::expand::CallGraph::for_source(&source, &at)?
+                .is_some_and(|g| g.test_attribute(owner, node, path));
+            Ok((case.caller_facts(), builtin))
+        })
+        .ok()?;
+        let rows = rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+        if !rows.iter().any(|(_, test)| *test) {
+            return None;
+        }
+        let guard = guard(rows.iter().map(|(facts, b)| (facts, *b)))?;
+        let meta = fragment::file("#![cfg(test)]", source.edition)
+            .ok()?
+            .descendants()
+            .find_map(ast::Meta::cast)?;
+        if guard.is_empty() {
+            Some(meta)
+        } else {
+            Some(ast::make::cfg_attr_meta(ast::make::cfg_flag(&guard), [meta]).into())
+        }
+    }
+
+    pub fn cfg_attributes(&self, owner: &str, node: &SyntaxNode) -> Vec<ast::Meta> {
+        let function = ast::Fn::can_cast(node.kind());
+        if function
+            && let Some(cached) = self
+                .attributes
+                .borrow()
+                .get(&(owner.to_owned(), node.clone()))
+        {
+            return cached.clone();
+        }
+        fn condition(
+            meta: ast::Meta,
+            test: &impl Fn(&ast::Path) -> Option<ast::Meta>,
+        ) -> Option<ast::Meta> {
+            match meta {
+                ast::Meta::CfgMeta(_) => Some(meta),
+                ast::Meta::CfgAttrMeta(attr) => {
+                    let mut inner = attr.metas().filter_map(|m| condition(m, test)).peekable();
+                    inner.peek()?;
+                    Some(ast::make::cfg_attr_meta(attr.cfg_predicate()?, inner).into())
+                }
+                ast::Meta::PathMeta(p) => test(&p.path()?),
+                _ => None,
+            }
+        }
+        let mut out = Vec::new();
+        for attr in node.children().filter_map(ast::Attr::cast) {
+            if let Some(meta) = attr.meta().and_then(|m| {
+                condition(m, &|p| {
+                    function
+                        .then(|| self.test_condition(owner, node, p))
+                        .flatten()
+                })
+            }) && !out
+                .iter()
+                .any(|n: &ast::Meta| n.to_string() == meta.to_string())
+            {
+                out.push(meta)
+            }
+        }
+        if function {
+            self.attributes
+                .borrow_mut()
+                .insert((owner.to_owned(), node.clone()), out.clone());
+        }
+        out
+    }
     pub fn caller_facts(&self) -> BTreeMap<String, bool> {
         self.facts
             .iter()
@@ -342,10 +462,28 @@ impl Case {
         }
         self.fixed.borrow_mut().insert(key, true);
     }
+    pub fn predicates(
+        &self,
+        owner: &str,
+        node: &SyntaxNode,
+    ) -> impl Iterator<Item = Predicate> + use<> {
+        let test = ast::Fn::can_cast(node.kind())
+            && node.children().any(|n| ast::Attr::can_cast(n.kind()));
+        test.then(|| self.cfg_attributes(owner, node))
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Predicate::meta(m, &mut |s| s))
+            .chain(
+                (!test)
+                    .then(|| node.children())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(ast::Attr::cast)
+                    .filter_map(|a| Predicate::meta(a.meta()?, &mut |s| s)),
+            )
+    }
     pub fn active(&self, owner: &str, node: &SyntaxNode) -> bool {
-        node.children()
-            .filter_map(ast::Attr::cast)
-            .filter_map(|a| Predicate::meta(a.meta()?, &mut |s| s))
+        self.predicates(owner, node)
             .all(|p| self.enabled(owner, &p))
     }
 }
