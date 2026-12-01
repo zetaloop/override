@@ -1058,6 +1058,18 @@ impl Selected<'_> {
             .find_map(ast::Fn::cast)
             .ok_or("extraction requires an enclosing function")?;
         let anchor = self.location.at(function.syntax().clone()).range().start();
+        let library = contract
+            .import
+            .as_ref()
+            .map(|name| -> Result<_> {
+                let scope = self.location.at(flow::module_scope(function.syntax())?);
+                let import = fragment::one::<ast::ExternCrate>(&fragment::file(
+                    &format!("extern crate core as {name};"),
+                    scope.edition,
+                )?)?;
+                Ok((scope.range().start(), scope.node.kind(), import))
+            })
+            .transpose()?;
         self.location.region = None;
         let location = self.location.clone();
         let mut source = self.source.clone();
@@ -1347,6 +1359,21 @@ impl Selected<'_> {
                     Some(&position),
                 )
             })?;
+        }
+        if let Some((start, kind, import)) = library {
+            let loc = source
+                .roots()
+                .next()
+                .unwrap()
+                .find_at(start, &|n| n.kind() == kind)
+                .ok_or("enclosing module of the extracted function is unavailable")?;
+            Selected {
+                source: &mut source,
+                location: loc,
+                flow: flow::Options::default(),
+                position: None,
+            }
+            .edit(|ed, node, _| insert_item(ed, node, import.syntax(), None))?;
         }
         *self.source = source;
         Ok(())

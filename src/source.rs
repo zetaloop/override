@@ -11,7 +11,7 @@ use crate::{Boundary, Result, Selector, flow, fragment, resolve::method::Target,
 pub struct Source {
     #[cfg(feature = "expand")]
     pub(crate) dependencies: Vec<(String, std::rc::Rc<Source>)>,
-    #[cfg(all(feature = "build", feature = "expand"))]
+    #[cfg(feature = "build")]
     pub(crate) input: Option<crate::sources::Input>,
     pub(crate) world: Option<std::rc::Rc<crate::condition::Case>>,
     pub(crate) root: SyntaxNode,
@@ -26,7 +26,7 @@ impl Source {
         Ok(Self {
             #[cfg(feature = "expand")]
             dependencies: Vec::new(),
-            #[cfg(all(feature = "build", feature = "expand"))]
+            #[cfg(feature = "build")]
             input: None,
             world: None,
             root: fragment::file(text, edition)?,

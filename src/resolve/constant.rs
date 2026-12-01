@@ -164,13 +164,21 @@ impl Argument {
             })
     }
 
-    pub(super) fn render_expr(&self, defs: &[Location], target: &Location) -> Option<String> {
+    pub(super) fn render_expr(
+        &self,
+        defs: &[Location],
+        target: &super::Destination,
+    ) -> Option<String> {
         let text = self.text(defs, target, &mut Vec::new())?;
         fragment::expression(&text, target.edition).ok()?;
         Some(text)
     }
 
-    pub(super) fn render_const_arg(&self, defs: &[Location], target: &Location) -> Option<String> {
+    pub(super) fn render_const_arg(
+        &self,
+        defs: &[Location],
+        target: &super::Destination,
+    ) -> Option<String> {
         let text = self.render_expr(defs, target)?;
         let expr = fragment::expression(&text, target.edition).ok()?;
         if matches!(&expr, ast::Expr::Literal(_) | ast::Expr::BlockExpr(_))
@@ -188,7 +196,7 @@ impl Argument {
     pub(super) fn render(
         &self,
         defs: &[Location],
-        target: &Location,
+        target: &super::Destination,
         segment: Option<&ast::PathSegment>,
     ) -> Option<String> {
         let parent = segment?.parent_path().syntax().parent()?;
@@ -216,14 +224,14 @@ impl Argument {
     fn text(
         &self,
         defs: &[Location],
-        target: &Location,
+        target: &super::Destination,
         active: &mut Vec<Location>,
     ) -> Option<String> {
         self.parts(defs)
             .iter()
             .map(|part| match part {
                 Part::Token(t) => Some(t.text().to_owned()),
-                Part::Opaque(node, at) => (at == target).then(|| node.to_string()),
+                Part::Opaque(node, at) => (at == target.site).then(|| node.to_string()),
                 Part::Argument(arg) => Some(format!("({})", arg.text(defs, target, active)?)),
                 Part::Path(path, ns, b) => {
                     let name = path_name(path);
@@ -280,7 +288,7 @@ impl Argument {
                     let body = arg.text(defs, target, active)?;
                     active.pop();
                     let ty = ty.render(defs, target)?;
-                    Some(format!("::core::convert::identity::<{ty}>({body})"))
+                    Some(format!("{}::convert::identity::<{ty}>({body})",target.library))
                 }
             })
             .collect()

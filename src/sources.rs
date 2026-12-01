@@ -18,7 +18,6 @@ const OWNER: &str = "Source directory prepared by override.\n";
 const MARKER: &str = ".override-source";
 
 pub struct Sources {
-    #[cfg(feature = "expand")]
     target: Option<Target>,
     #[cfg(feature = "expand")]
     session: crate::expand::cargo::Session,
@@ -205,7 +204,6 @@ impl Package {
             }
         }
         Ok(Sources {
-            #[cfg(feature = "expand")]
             target: None,
             #[cfg(feature = "expand")]
             session: Default::default(),
@@ -229,10 +227,7 @@ impl Sources {
             return Err("target belongs to a different package".into());
         }
         self.edition = edition(target.edition)?;
-        #[cfg(feature = "expand")]
-        {
-            self.target = Some(target.clone());
-        }
+        self.target = Some(target.clone());
         Ok(self)
     }
 
@@ -246,19 +241,15 @@ impl Sources {
     }
     fn source(&self, path: &Path) -> Result<(String, Source)> {
         let original = fs::read_to_string(path)?;
-        let source = Source::parse(&original, self.edition)?;
-        #[cfg(feature = "expand")]
-        let source = {
-            let mut s = source;
-            s.input = Some(Input {
-                package: self.package.clone(),
-                target: self.target.clone(),
-                directory: self.directory.clone(),
-                file: path.strip_prefix(&self.directory)?.into(),
-                session: self.session.clone(),
-            });
-            s
-        };
+        let mut source = Source::parse(&original, self.edition)?;
+        source.input = Some(Input {
+            package: self.package.clone(),
+            target: self.target.clone(),
+            directory: self.directory.clone(),
+            file: path.strip_prefix(&self.directory)?.into(),
+            #[cfg(feature = "expand")]
+            session: self.session.clone(),
+        });
         Ok((original, source))
     }
 
@@ -297,12 +288,12 @@ fn relative_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "expand")]
 #[derive(Clone)]
 pub(crate) struct Input {
     pub package: Package,
     pub target: Option<Target>,
     pub directory: PathBuf,
     pub file: PathBuf,
+    #[cfg(feature = "expand")]
     pub session: crate::expand::cargo::Session,
 }

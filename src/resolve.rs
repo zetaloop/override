@@ -529,6 +529,17 @@ enum GenericBinding {
 
 type Bindings = std::rc::Rc<[(String, GenericBinding)]>;
 
+struct Destination<'a> {
+    site: &'a Location,
+    library: &'a str,
+}
+impl std::ops::Deref for Destination<'_> {
+    type Target = Location;
+    fn deref(&self) -> &Location {
+        self.site
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ScopedType {
     pub site: Location,
@@ -611,18 +622,33 @@ impl ScopedType {
         cur
     }
 
+    #[cfg(feature = "expand")]
     pub fn to_ast(&self, defs: &[Location], target: &Location) -> Option<ast::Type> {
-        fragment::ty(&self.render(defs, target)?, target.edition).ok()
+        self.write_type(defs, target, "::core")
     }
 
-    fn render(&self, defs: &[Location], target: &Location) -> Option<String> {
+    fn write_type(&self, defs: &[Location], target: &Location, library: &str) -> Option<ast::Type> {
+        fragment::ty(
+            &self.render(
+                defs,
+                &Destination {
+                    site: target,
+                    library,
+                },
+            )?,
+            target.edition,
+        )
+        .ok()
+    }
+
+    fn render(&self, defs: &[Location], target: &Destination) -> Option<String> {
         self.render_inner(defs, target, &mut Vec::new())
     }
 
     fn render_inner(
         &self,
         defs: &[Location],
-        target: &Location,
+        target: &Destination,
         seen_aliases: &mut Vec<Location>,
     ) -> Option<String> {
         self.render_node(defs, target, self.ty.syntax(), seen_aliases)
@@ -631,7 +657,7 @@ impl ScopedType {
     fn render_node(
         &self,
         defs: &[Location],
-        target: &Location,
+        target: &Destination,
         node: &SyntaxNode,
         seen_aliases: &mut Vec<Location>,
     ) -> Option<String> {
@@ -947,6 +973,7 @@ pub(crate) fn retarget_type(
     site: &Location,
     target: &Location,
     ty: ast::Type,
+    library: &str,
 ) -> Option<ast::Type> {
     let defs = declarations(source)
         .into_iter()
@@ -957,7 +984,7 @@ pub(crate) fn retarget_type(
     } else {
         site.clone()
     };
-    ScopedType::new(&origin, ty).to_ast(&defs, target)
+    ScopedType::new(&origin, ty).write_type(&defs, target, library)
 }
 
 pub(crate) fn value_type(
@@ -965,12 +992,13 @@ pub(crate) fn value_type(
     location: &Location,
     target: &Location,
     expression: &ast::Expr,
+    library: &str,
 ) -> Option<ast::Type> {
     let defs = declarations(source)
         .into_iter()
         .map(|(_, at)| at)
         .collect::<Vec<_>>();
-    scoped_value_type(source, &defs, location, expression)?.to_ast(&defs, target)
+    scoped_value_type(source, &defs, location, expression)?.write_type(&defs, target, library)
 }
 
 fn bind_generics(

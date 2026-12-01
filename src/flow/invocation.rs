@@ -203,8 +203,8 @@ fn rewrite(
         }
         choices.extend(group.into_iter().map(|(a, _, _)| (a, text.clone())));
     }
-    let mut selected =
-        choose(&choices).ok_or("macro alternatives have no distinguishing caller cfg")?;
+    let mut selected = choose(&choices, contract.root())
+        .ok_or("macro alternatives have no distinguishing caller cfg")?;
     if needs_semicolon {
         selected.push(';');
     }

@@ -63,7 +63,7 @@ fn attribute(condition: String) -> String {
     }
 }
 
-pub(super) fn choose(rows: &[(&Analysis, String)]) -> Option<String> {
+pub(super) fn choose(rows: &[(&Analysis, String)], root: &str) -> Option<String> {
     let mut choices = Vec::new();
     for (_, s) in rows {
         if !choices.contains(&s) {
@@ -73,15 +73,6 @@ pub(super) fn choose(rows: &[(&Analysis, String)]) -> Option<String> {
     let last = choices.pop()?;
     if choices.is_empty() {
         return Some(last.clone());
-    }
-    let root = rows
-        .first()
-        .map(|(a, _)| if a.root.is_empty() { "::core" } else { a.root })?;
-    if rows
-        .iter()
-        .any(|(a, _)| (if a.root.is_empty() { "::core" } else { a.root }) != root)
-    {
-        return None;
     }
     let cases = rows.iter().map(|(a, _)| *a).collect::<Vec<_>>();
     let mut arms = Vec::new();
@@ -101,6 +92,7 @@ impl Contract {
         signature: &ast::Fn,
         region: &[ra_ap_syntax::SyntaxElement],
         cases: &[&Analysis],
+        library: Option<&super::library::Library>,
     ) -> Result<Self> {
         use ra_ap_syntax::AstNode;
         let mut common = Self {
@@ -146,14 +138,9 @@ impl Contract {
                 }
             }
         }
-        if !common.exits.is_empty() || common.container.is_some() {
-            for a in cases {
-                let r = if a.root.is_empty() { "::core" } else { a.root };
-                if !common.root.is_empty() && common.root != r {
-                    return Err("standard library root path depends on cfg in Rust 2015".into());
-                }
-                common.root = r;
-            }
+        if let Some(library) = library {
+            common.root.clone_from(&library.path);
+            common.import.clone_from(&library.import);
         }
         for u in uses {
             let g = guard(cases, |a| a.uses.contains(&u)).ok_or_else(|| {
@@ -199,8 +186,8 @@ impl Contract {
                     )
                 })
                 .collect::<Vec<_>>();
-            common.ty =
-                choose(&types).ok_or("exit value types cannot be distinguished by a caller cfg")?;
+            common.ty = choose(&types, common.root())
+                .ok_or("exit value types cannot be distinguished by a caller cfg")?;
         }
         if !common.exits.is_empty()
             || (super::has_tail_value(region) && cases.iter().any(|a| !a.bindings.is_empty()))
@@ -290,13 +277,19 @@ impl Selected<'_> {
     pub fn extract(self, signature: &str, arguments: &[&str]) -> Result<()> {
         let signature = fragment::signature(signature, self.source.edition)?;
         let region = self.extraction_region()?;
+        let mut library = None;
         let cases = Case::each(&self.location.conditions, |case| {
             let (source, location) = self.source.in_case(&self.location, case);
             if !location.available(&location.node) {
                 return Ok(None);
             }
             Ok(Some(Analysis::new(
-                &source, &location, &region, &signature, &self.flow,
+                &source,
+                &location,
+                &region,
+                &signature,
+                &self,
+                &mut library,
             )?))
         })?;
         let cases = cases
@@ -304,13 +297,27 @@ impl Selected<'_> {
             .filter_map(|(c, a)| Some((c, a?)))
             .collect::<Vec<_>>();
         if cases.is_empty() {
-            let a = Analysis::new(self.source, &self.location, &region, &signature, &self.flow)?;
-            let common = Contract::from_cases(self.source, &signature, &region, &[&a])?;
+            let a = Analysis::new(
+                self.source,
+                &self.location,
+                &region,
+                &signature,
+                &self,
+                &mut library,
+            )?;
+            let common =
+                Contract::from_cases(self.source, &signature, &region, &[&a], library.as_ref())?;
             let writes = common.writes(self.source, &signature, &[&a])?;
             return self.extract_one(&signature, arguments, &region, &a, &common, &writes);
         }
         let analyses: Vec<_> = cases.iter().map(|(_, a)| a).collect();
-        let common = Contract::from_cases(self.source, &signature, &region, &analyses)?;
+        let common = Contract::from_cases(
+            self.source,
+            &signature,
+            &region,
+            &analyses,
+            library.as_ref(),
+        )?;
         let writes = common.writes(self.source, &signature, &analyses)?;
         let mut output = None;
         for (facts, a) in cases {

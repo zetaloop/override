@@ -14,6 +14,8 @@ use crate::{
 mod capture;
 mod conditional;
 mod imports;
+mod library;
+pub(crate) use library::module_scope;
 
 #[cfg(feature = "expand")]
 mod invocation;
@@ -420,49 +422,6 @@ impl Container {
     }
 }
 
-fn std_root(source: &Source, location: &Location) -> &'static str {
-    if source.edition >= ra_ap_syntax::Edition::Edition2018 {
-        return "::core";
-    }
-    #[cfg(all(feature = "build", feature = "expand"))]
-    let crate_root = location
-        .world
-        .as_ref()
-        .and_then(|w| w.site.as_ref())
-        .and_then(|site| {
-            let f = site.files.iter().find(|f| f.module.is_empty())?;
-            let mut root = Location::root(f.syntax.clone(), site.edition);
-            root.world = location.world.clone();
-            Some(root)
-        })
-        .or_else(|| source.roots().find(|r| r.module.is_empty()));
-    #[cfg(not(all(feature = "build", feature = "expand")))]
-    let crate_root = source.roots().find(|r| r.module.is_empty());
-    let Some(crate_root) = crate_root else {
-        return "::std";
-    };
-    let no_std = crate::condition::has_attribute(
-        location,
-        &crate_root,
-        |meta| matches!(meta, ast::Meta::PathMeta(m) if m.path().is_some_and(|p| p.to_string() == "no_std")),
-    );
-    if no_std {
-        return "::core";
-    }
-    let extern_core = crate_root
-        .node
-        .children()
-        .filter_map(ast::ExternCrate::cast)
-        .any(|ext| {
-            crate_root.available(ext.syntax())
-                && ext.rename().map_or_else(
-                    || ext.name_ref().is_some_and(|n| n.text() == "core"),
-                    |r| r.name().is_some_and(|n| n.text() == "core"),
-                )
-        });
-    if extern_core { "::core" } else { "::std" }
-}
-
 pub(crate) struct Transformed {
     pub body: ast::Expr,
     pub call: ast::Expr,
@@ -507,20 +466,21 @@ pub(crate) struct Analysis {
     bindings: Vec<(String, ast::Pat)>,
     facts: std::collections::BTreeMap<String, bool>,
     world: Option<std::rc::Rc<crate::condition::Case>>,
-    root: &'static str,
     #[cfg(feature = "expand")]
     names: HashSet<String>,
     direct: bool,
 }
 
 impl Analysis {
-    pub fn new(
+    fn new(
         source: &Source,
         location: &Location,
         region: &[SyntaxElement],
         signature: &ast::Fn,
-        options: &Options,
+        selected: &Selected<'_>,
+        library: &mut Option<library::Library>,
     ) -> Result<Self> {
+        let options = &selected.flow;
         let facts = source
             .world
             .as_deref()
@@ -623,7 +583,19 @@ impl Analysis {
             macros,
             !direct,
         )?;
-        let root = std_root(source, location);
+        let root = if (!tries.is_empty() && options.propagate)
+            || (!jumps.is_empty() && options.control_flow)
+        {
+            if library.is_none() {
+                *library = Some(library::Library::for_source(
+                    selected.source,
+                    &selected.location,
+                )?);
+            }
+            library.as_ref().unwrap().path.as_str()
+        } else {
+            "::core"
+        };
         let container = if !tries.is_empty() && options.propagate {
             let [target] = tries.as_slice() else {
                 return Err("selected region has several external return contexts".into());
@@ -668,6 +640,7 @@ impl Analysis {
                                             &jump.target,
                                             &imports.destination,
                                             ty,
+                                            root,
                                         )
                                     })
                                     .or_else(|| {
@@ -677,6 +650,7 @@ impl Analysis {
                                                 &jump.location,
                                                 &imports.destination,
                                                 expression,
+                                                root,
                                             )
                                         })
                                     })
@@ -719,7 +693,7 @@ impl Analysis {
                                                 source,
                                                 &candidate.target,
                                                 &imports.destination,
-                                                ty,
+                                                ty, root,
                                             )
                                         })
                                         .or_else(|| {
@@ -727,7 +701,7 @@ impl Analysis {
                                                 source,
                                                 &candidate.location,
                                                 &imports.destination,
-                                                expression,
+                                                expression, root,
                                             )
                                         })
                                         .map(|ty| ty.to_string())
@@ -765,7 +739,6 @@ impl Analysis {
         Ok(Self {
             facts,
             world: source.world.clone(),
-            root,
             #[cfg(feature = "expand")]
             macros,
             jumps,
@@ -1150,7 +1123,8 @@ impl Exit {
 
 #[derive(Default)]
 pub(crate) struct Contract {
-    root: &'static str,
+    root: String,
+    pub(crate) import: Option<String>,
     name: String,
     ty: String,
     exits: Vec<Exit>,
@@ -1160,11 +1134,11 @@ pub(crate) struct Contract {
 }
 
 impl Contract {
-    fn root(&self) -> &'static str {
+    fn root(&self) -> &str {
         if self.root.is_empty() {
             "::core"
         } else {
-            self.root
+            &self.root
         }
     }
 
