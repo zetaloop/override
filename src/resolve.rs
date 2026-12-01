@@ -1547,31 +1547,34 @@ fn nominal_types(source: &Source, usage: &Location, text: &str) -> Vec<Location>
 }
 
 #[cfg(feature = "expand")]
+fn builtin_path(
+    defs: &[Location],
+    site: &Location,
+    namespace: Namespace,
+    name: &str,
+) -> Option<String> {
+    let bindings = symbol::lookup(defs, site, name, Some(namespace), &mut HashSet::new());
+    let path = match bindings.as_slice() {
+        [] if !name.contains("::") => name,
+        [b] if b.unresolved.is_some() && b.imports.is_empty() && !name.contains("::") => name,
+        [b] => b.unresolved.as_deref()?,
+        _ => return None,
+    };
+    Some(path.trim_start_matches("::").replace("r#", ""))
+}
+
+#[cfg(feature = "expand")]
 fn primitive_path(defs: &[Location], site: &Location, path: &ast::Path) -> bool {
     use hir_def::builtin_type::BuiltinType;
-    if path.segment().and_then(|s| s.generic_arg_list()).is_some() {
-        return false;
-    }
-    let name = path_name(path);
-    let bindings = symbol::lookup(
-        defs,
-        site,
-        &name,
-        Some(Namespace::Type),
-        &mut HashSet::new(),
-    );
-    let raw = match bindings.as_slice() {
-        [] => name.as_str(),
-        [b] if b.unresolved.is_some() => b.unresolved.as_deref().unwrap_or(&name),
-        _ => return false,
-    };
-    let trimmed = raw.trim_start_matches("::");
-    let bare = trimmed
-        .strip_prefix("core::primitive::")
-        .or_else(|| trimmed.strip_prefix("std::primitive::"))
-        .unwrap_or(trimmed);
-    BuiltinType::by_name(&hir_expand::name::Name::new_root(bare))
-        .is_some_and(|ty| ty != BuiltinType::Str)
+    path.segment().and_then(|s| s.generic_arg_list()).is_none()
+        && builtin_path(defs, site, Namespace::Type, &path_name(path)).is_some_and(|raw| {
+            let name = raw
+                .strip_prefix("core::primitive::")
+                .or_else(|| raw.strip_prefix("std::primitive::"))
+                .unwrap_or(&raw);
+            BuiltinType::by_name(&hir_expand::name::Name::new_root(name))
+                .is_some_and(|ty| ty != BuiltinType::Str)
+        })
 }
 
 #[cfg(feature = "expand")]
@@ -1579,20 +1582,7 @@ fn direct_marker(defs: &[Location], site: &Location, path: &ast::Path) -> Option
     if path.segment().and_then(|s| s.generic_arg_list()).is_some() {
         return None;
     }
-    let name = path_name(path);
-    let bindings = symbol::lookup(
-        defs,
-        site,
-        &name,
-        Some(Namespace::Type),
-        &mut HashSet::new(),
-    );
-    let raw = match bindings.as_slice() {
-        [] => name.as_str(),
-        [b] if b.unresolved.is_some() => b.unresolved.as_deref().unwrap_or(&name),
-        _ => return None,
-    };
-    match raw.trim_start_matches("::") {
+    match builtin_path(defs, site, Namespace::Type, &path_name(path))?.as_str() {
         "Copy" | "core::marker::Copy" | "std::marker::Copy" => Some("Copy"),
         "Clone" | "core::clone::Clone" | "std::clone::Clone" => Some("Clone"),
         "Sized" | "core::marker::Sized" | "std::marker::Sized" => Some("Sized"),
@@ -1814,50 +1804,40 @@ fn active_at(site: &Location, loc: &Location) -> bool {
 }
 
 #[cfg(feature = "expand")]
-fn has_derive_copy(site: &Location, decl: &Location) -> bool {
-    let default_case;
-    let case = match &site.world {
-        Some(w) => w.as_ref(),
-        None => {
-            default_case = crate::condition::Case::default();
-            &default_case
-        }
-    };
-    let derive_tokens_have_copy = |tt: &ast::TokenTree| {
-        tt.syntax()
-            .children_with_tokens()
-            .filter_map(|e| e.into_token())
-            .any(|tok| tok.text() == "Copy")
-    };
-    decl.node
-        .children()
-        .filter_map(ast::Attr::cast)
-        .any(|attr| {
-            if let Some((attr_name, tt)) = attr.as_simple_call()
-                && attr_name == "derive"
-                && derive_tokens_have_copy(&tt)
-            {
+fn has_derive_copy(defs: &[Location], site: &Location, decl: &Location) -> bool {
+    let standard = |path: &str, item: &str, module: &str| {
+        builtin_path(defs, decl, Namespace::Macro, path).is_some_and(|path| {
+            if path == item {
                 return true;
             }
-            if let Some(ast::Meta::CfgAttrMeta(cfg_attr)) = attr.meta()
-                && let Some(pred) = cfg_attr.cfg_predicate()
-                && case.enabled(
-                    &decl.krate,
-                    &crate::condition::Predicate::syntax(pred, &mut |s| s),
-                )
-            {
-                return cfg_attr.metas().any(|m| {
-                    m.syntax()
-                        .first_token()
-                        .is_some_and(|t| t.text() == "derive")
-                        && m.syntax()
-                            .children()
-                            .find_map(ast::TokenTree::cast)
-                            .is_some_and(|tt| derive_tokens_have_copy(&tt))
-                });
-            }
-            false
+            let Some(path) = path
+                .strip_prefix("core::")
+                .or_else(|| path.strip_prefix("std::"))
+            else {
+                return false;
+            };
+            let (parent, member) = path.rsplit_once("::").unwrap_or(("", path));
+            member == item && (parent == module || parent.starts_with("prelude::"))
         })
+    };
+    crate::condition::has_attribute(site, decl, |meta| {
+        let ast::Meta::TokenTreeMeta(call) = meta else {
+            return false;
+        };
+        let (Some(path), Some(tt)) = (call.path(), call.token_tree()) else {
+            return false;
+        };
+        standard(&path_name(&path), "derive", "")
+            && fragment::spelling(tt.syntax())
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|paths| {
+                    paths
+                        .split(',')
+                        .filter(|p| !p.is_empty())
+                        .any(|p| standard(p, "Copy", "marker"))
+                })
+    })
 }
 
 #[cfg(feature = "expand")]
@@ -2122,7 +2102,7 @@ fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) ->
                         ) {
                             false
                         } else if let Some(subs) = bind_generics(&cur, d, path_ty) {
-                            let derived = has_derive_copy(&cur.site, d)
+                            let derived = has_derive_copy(defs, &cur.site, d)
                                 && subs.iter().all(|(_, b)| match b {
                                     GenericBinding::Type(arg_scoped) => {
                                         copy_type_memo(defs, arg_scoped, memo)

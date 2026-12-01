@@ -864,7 +864,13 @@ fn lookup_inner(
     } else {
         vec![Binding {
             declaration: context.clone(),
-            unresolved: Some(resolve::absolute(text, &resolve::module_path(context))),
+            unresolved: Some(
+                if namespace == Some(Namespace::Type) && matches!(text, "core" | "std") {
+                    text.to_owned()
+                } else {
+                    resolve::absolute(text, &resolve::module_path(context))
+                },
+            ),
             imports: Vec::new(),
         }]
     }

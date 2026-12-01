@@ -97,6 +97,37 @@ impl Predicate {
     }
 }
 
+#[cfg(feature = "expand")]
+pub(crate) fn has_attribute(
+    site: &crate::source::Location,
+    decl: &crate::source::Location,
+    matches: impl Fn(&ast::Meta) -> bool,
+) -> bool {
+    let default_case;
+    let case = match &site.world {
+        Some(case) => case.as_ref(),
+        None => {
+            default_case = Case::default();
+            &default_case
+        }
+    };
+    decl.node
+        .children()
+        .filter_map(ast::Attr::cast)
+        .flat_map(|attr| attr.skip_cfg_attrs())
+        .any(|meta| {
+            matches(&meta)
+                && meta
+                    .syntax()
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|n| !ast::Attr::can_cast(n.kind()))
+                    .filter_map(ast::CfgAttrMeta::cast)
+                    .filter_map(|m| m.cfg_predicate())
+                    .all(|p| case.enabled(&decl.krate, &Predicate::syntax(p, &mut |s| s)))
+        })
+}
+
 type Key = (String, String);
 pub(crate) type Facts = BTreeMap<Key, bool>;
 

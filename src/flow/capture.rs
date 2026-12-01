@@ -424,47 +424,16 @@ fn places_overlap(a: &[String], b: &[String]) -> bool {
 }
 
 fn has_repr_packed(site: &Location, decl: &Location) -> bool {
-    let default_case;
-    let case = match &site.world {
-        Some(w) => w.as_ref(),
-        None => {
-            default_case = Case::default();
-            &default_case
-        }
-    };
-    let tokens_have_packed = |tt: &ast::TokenTree| {
-        tt.syntax()
-            .descendants_with_tokens()
-            .filter_map(|e| e.into_token())
-            .any(|tok| tok.text() == "packed")
-    };
-    decl.node
-        .children()
-        .filter_map(ast::Attr::cast)
-        .any(|attr| {
-            if let Some((attr_name, tt)) = attr.as_simple_call()
-                && attr_name == "repr"
-                && tokens_have_packed(&tt)
-            {
-                return true;
-            }
-            if let Some(ast::Meta::CfgAttrMeta(cfg_attr)) = attr.meta()
-                && let Some(pred) = cfg_attr.cfg_predicate()
-                && case.enabled(
-                    &decl.krate,
-                    &crate::condition::Predicate::syntax(pred, &mut |s| s),
-                )
-            {
-                return cfg_attr.metas().any(|m| {
-                    m.syntax().first_token().is_some_and(|t| t.text() == "repr")
-                        && m.syntax()
-                            .children()
-                            .find_map(ast::TokenTree::cast)
-                            .is_some_and(|tt| tokens_have_packed(&tt))
-                });
-            }
-            false
+    crate::condition::has_attribute(site, decl, |meta| {
+        meta.as_simple_call().is_some_and(|(name, tt)| {
+            name == "repr"
+                && tt
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .any(|t| t.text() == "packed")
         })
+    })
 }
 
 fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Result<()> {
