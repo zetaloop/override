@@ -12,6 +12,7 @@ use crate::{
     symbol::{self, Namespace},
 };
 
+mod constant;
 pub(crate) mod method;
 mod parameters;
 
@@ -570,14 +571,17 @@ pub(crate) fn expected_type(location: &Location) -> Option<ast::Type> {
 #[derive(Clone)]
 enum GenericBinding {
     Type(ScopedType),
-    Text(String),
+    Const(constant::Argument),
+    Lifetime(String),
 }
+
+type Bindings = std::rc::Rc<[(String, GenericBinding)]>;
 
 #[derive(Clone)]
 pub(crate) struct ScopedType {
     pub site: Location,
     pub ty: ast::Type,
-    env: std::rc::Rc<[(String, GenericBinding)]>,
+    env: Bindings,
 }
 
 impl ScopedType {
@@ -599,13 +603,8 @@ impl ScopedType {
 
     pub fn resolve(defs: &[Location], input: &Self) -> Self {
         let mut cur = input.clone();
-        let mut visited = Vec::<(Location, SyntaxNode)>::new();
-        let mut depth = 0usize;
+        let mut aliases = Vec::<Location>::new();
         while let ast::Type::PathType(ref path_ty) = cur.ty {
-            if depth >= 64 {
-                break;
-            }
-            depth += 1;
             let Some(path) = path_ty.path() else {
                 break;
             };
@@ -615,6 +614,13 @@ impl ScopedType {
                 && let Some((_, GenericBinding::Type(bound))) =
                     cur.env.iter().find(|(k, _)| k == &name)
             {
+                // An argument resumes the expansion in which it was written.
+                aliases.truncate(
+                    aliases
+                        .iter()
+                        .rposition(|a| a == &bound.site)
+                        .map_or(0, |i| i + 1),
+                );
                 cur = bound.clone();
                 continue;
             }
@@ -634,14 +640,10 @@ impl ScopedType {
             let Some(alias) = ast::TypeAlias::cast(b.declaration.node.clone()) else {
                 break;
             };
-            let syntax_key = cur.ty.syntax().clone();
-            if visited
-                .iter()
-                .any(|(d, syn)| d.same(&b.declaration) && syn == &syntax_key)
-            {
+            if aliases.contains(&b.declaration) {
                 break;
             }
-            visited.push((b.declaration.clone(), syntax_key));
+            aliases.push(b.declaration.clone());
             let Some(target) = alias.ty() else {
                 break;
             };
@@ -657,23 +659,21 @@ impl ScopedType {
         cur
     }
 
-    pub fn to_ast(&self, defs: &[Location], target_edition: Edition) -> Option<ast::Type> {
-        fragment::ty(&self.render(defs)?, target_edition).ok()
+    pub fn to_ast(&self, defs: &[Location], target: &Location) -> Option<ast::Type> {
+        fragment::ty(&self.render(defs, target)?, target.edition).ok()
     }
 
-    fn render(&self, defs: &[Location]) -> Option<String> {
-        let pairs = self
-            .env
-            .iter()
-            .map(|(k, v)| {
-                let text = match v {
-                    GenericBinding::Type(st) => st.render(defs)?,
-                    GenericBinding::Text(s) => s.clone(),
-                };
-                Some((k.clone(), text))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(type_text_with(defs, &self.site, self.ty.syntax(), &pairs))
+    fn render(&self, defs: &[Location], target: &Location) -> Option<String> {
+        type_text_with(defs, &self.site, self.ty.syntax(), |name, segment| {
+            let Some((_, binding)) = self.env.iter().find(|(k, _)| k == name) else {
+                return Some(None);
+            };
+            Some(Some(match binding {
+                GenericBinding::Type(ty) => ty.render(defs, target)?,
+                GenericBinding::Lifetime(s) => s.clone(),
+                GenericBinding::Const(arg) => arg.render(defs, target, segment)?,
+            }))
+        })
     }
 }
 
@@ -744,23 +744,14 @@ pub(crate) fn value_type(
         .into_iter()
         .map(|(_, at)| at)
         .collect::<Vec<_>>();
-    scoped_value_type(source, &defs, location, expression)?.to_ast(&defs, location.edition)
-}
-
-fn substitute_token(raw: &str, env: &[(String, GenericBinding)]) -> String {
-    env.iter()
-        .find_map(|(k, v)| match v {
-            GenericBinding::Text(s) if k == raw => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| raw.to_owned())
+    scoped_value_type(source, &defs, location, expression)?.to_ast(&defs, location)
 }
 
 fn bind_generics(
     caller: &ScopedType,
     declaration: &Location,
     path_ty: &ast::PathType,
-) -> Option<std::rc::Rc<[(String, GenericBinding)]>> {
+) -> Option<Bindings> {
     let args = path_ty.path()?.segment()?.generic_arg_list();
     let Some(generics) = declaration
         .node
@@ -790,11 +781,14 @@ fn bind_generics(
                     let raw = la
                         .lifetime()
                         .map_or_else(|| "'_".to_owned(), |lt| lt.to_string());
-                    substitute_token(&raw, &caller.env)
+                    match caller.env.iter().find(|(k, _)| k == &raw) {
+                        Some((_, GenericBinding::Lifetime(s))) => s.clone(),
+                        _ => raw,
+                    }
                 } else {
                     "'_".to_owned()
                 };
-                env.push((name, GenericBinding::Text(text)));
+                env.push((name, GenericBinding::Lifetime(text)));
             }
             ast::GenericParam::TypeParam(tp) => {
                 let bound = if let Some(arg) = actual.next_if(|a| {
@@ -817,17 +811,31 @@ fn bind_generics(
                 env.push((name, GenericBinding::Type(bound)));
             }
             ast::GenericParam::ConstParam(cp) => {
-                let text = if let Some(arg) = actual.next_if(|a| {
+                let arg = if let Some(arg) = actual.next_if(|a| {
                     !matches!(
                         a,
                         ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::LifetimeArg(_)
                     )
                 }) {
-                    substitute_token(&fragment::spelling(arg.syntax()), &caller.env)
+                    let node = match arg {
+                        ast::GenericArg::ConstArg(arg) => arg.expr()?.syntax().clone(),
+                        ast::GenericArg::TypeArg(arg) => {
+                            let ast::Type::PathType(ty) = arg.ty()? else {
+                                return None;
+                            };
+                            ty.path()?.syntax().clone()
+                        }
+                        _ => return None,
+                    };
+                    constant::Argument::new(&caller.site, node, caller.env.clone())
                 } else {
-                    substitute_token(&fragment::spelling(cp.default_val()?.syntax()), &env)
+                    constant::Argument::new(
+                        declaration,
+                        cp.default_val()?.expr()?.syntax().clone(),
+                        env.as_slice().into(),
+                    )
                 };
-                env.push((name, GenericBinding::Text(text)));
+                env.push((name, GenericBinding::Const(arg)));
             }
         }
     }
@@ -887,8 +895,7 @@ pub(crate) fn field_type(defs: &[Location], ty: &ScopedType, field: &str) -> Opt
             } else {
                 return None;
             };
-            let child_env =
-                bind_generics(&cur, owner, path_ty).unwrap_or_else(|| std::rc::Rc::from([]));
+            let child_env = bind_generics(&cur, owner, path_ty).unwrap_or_default();
             if owner
                 .node
                 .children()
@@ -1041,15 +1048,23 @@ pub(crate) fn type_text(
         .into_iter()
         .map(|(_, at)| at)
         .collect::<Vec<_>>();
-    type_text_with(&definitions, context, node, substitutions)
+    type_text_with(&definitions, context, node, |name, _| {
+        Some(
+            substitutions
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone()),
+        )
+    })
+    .unwrap()
 }
 
 fn type_text_with(
     definitions: &[Location],
     context: &Location,
     node: &SyntaxNode,
-    substitutions: &[(String, String)],
-) -> String {
+    mut substitute: impl FnMut(&str, Option<&ast::PathSegment>) -> Option<Option<String>>,
+) -> Option<String> {
     let imports = imports(context);
     let generics = context
         .ancestors()
@@ -1098,11 +1113,11 @@ fn type_text_with(
                 .iter()
                 .find(|(range, _)| range.contains_range(token.text_range()))
             {
-                return if range.start() == token.text_range().start() {
+                return Some(if range.start() == token.text_range().start() {
                     text.clone()
                 } else {
                     String::new()
-                };
+                });
             }
             let name = token.text();
             let segment = token
@@ -1116,25 +1131,26 @@ fn type_text_with(
                 .parent()
                 .is_some_and(|node| ast::Lifetime::can_cast(node.kind()));
             if (head || lifetime)
-                && let Some((_, value)) = substitutions
-                    .iter()
-                    .find(|(parameter, _)| parameter == name)
+                && let Some(value) = substitute(name, segment.as_ref())?
             {
-                return if head
-                    && segment.is_some_and(|segment| {
-                        segment
-                            .parent_path()
-                            .syntax()
-                            .parent()
-                            .is_some_and(|parent| ast::Path::can_cast(parent.kind()))
-                    }) {
-                    format!("<{value}>")
-                } else {
-                    value.clone()
-                };
+                return Some(
+                    if head
+                        && segment.is_some_and(|segment| {
+                            segment
+                                .parent_path()
+                                .syntax()
+                                .parent()
+                                .is_some_and(|parent| ast::Path::can_cast(parent.kind()))
+                        })
+                    {
+                        format!("<{value}>")
+                    } else {
+                        value
+                    },
+                );
             }
             if !head || generics.contains(name) || name == "Self" {
-                return name.to_owned();
+                return Some(name.to_owned());
             }
             let bindings = symbol::lookup(
                 definitions,
@@ -1152,22 +1168,25 @@ fn type_text_with(
                     .ancestors()
                     .any(|node| ast::StmtList::can_cast(node.kind()))
                 {
-                    return name.to_owned();
+                    return Some(name.to_owned());
                 }
                 let full = [declaration.module.clone(), qualified(declaration)]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join("::");
-                return format!("crate::{full}");
+                return Some(format!("crate::{full}"));
             }
             if let Some((_, target)) = imports.iter().find(|(alias, _)| alias == name) {
                 if target.starts_with("self::") || target.starts_with("super::") {
-                    return format!("crate::{}", absolute(target, &module_path(context)));
+                    return Some(format!(
+                        "crate::{}",
+                        absolute(target, &module_path(context))
+                    ));
                 }
-                return target.clone();
+                return Some(target.clone());
             }
-            name.to_owned()
+            Some(name.to_owned())
         })
         .collect()
 }
@@ -1741,12 +1760,13 @@ fn same_resolved_type(defs: &[Location], left: &ScopedType, right: &ScopedType) 
                                                 GenericBinding::Type(tb),
                                             ) => same_resolved_type(defs, ta, tb),
                                             (
-                                                GenericBinding::Text(xa),
-                                                GenericBinding::Text(xb),
-                                            ) => {
-                                                xa.starts_with('\'') && xb.starts_with('\'')
-                                                    || xa == xb
-                                            }
+                                                GenericBinding::Const(a),
+                                                GenericBinding::Const(b),
+                                            ) => a.same(defs, b),
+                                            (
+                                                GenericBinding::Lifetime(_),
+                                                GenericBinding::Lifetime(_),
+                                            ) => true,
                                             _ => false,
                                         }
                                     })
@@ -1841,8 +1861,7 @@ fn has_derive_copy(site: &Location, decl: &Location) -> bool {
 }
 
 #[cfg(feature = "expand")]
-type CopyMemo =
-    std::collections::HashMap<(SyntaxNode, usize), (std::rc::Rc<[(String, GenericBinding)]>, bool)>;
+type CopyMemo = std::collections::HashMap<(SyntaxNode, usize), (Bindings, bool)>;
 
 #[cfg(feature = "expand")]
 fn explicit_copy_impl(
@@ -1892,7 +1911,6 @@ fn explicit_copy_impl(
             continue;
         }
         let mut imp_params = Vec::<(String, bool)>::new();
-        let mut imp_consts = HashSet::<String>::new();
         let mut imp_lifetimes = HashSet::<String>::new();
         if let Some(generics) = imp
             .syntax()
@@ -1909,12 +1927,7 @@ fn explicit_copy_impl(
                             imp_lifetimes.insert(lt.to_string());
                         }
                     }
-                    ast::GenericParam::ConstParam(cp) => {
-                        let Some(name) = cp.name() else {
-                            continue 'imp;
-                        };
-                        imp_consts.insert(name.text().to_owned());
-                    }
+                    ast::GenericParam::ConstParam(_) => {}
                     ast::GenericParam::TypeParam(tp) => {
                         let Some(name) = tp.name() else {
                             continue 'imp;
@@ -1997,8 +2010,8 @@ fn explicit_copy_impl(
             continue;
         }
         let mut matched_params = Vec::<(String, ScopedType)>::new();
-        let mut matched_consts = Vec::<(String, String)>::new();
-        for ((param_key, self_arg), (_, actual_arg)) in imp_subs.iter().zip(subs.iter()) {
+        let mut matched_consts = Vec::<(Location, &constant::Argument)>::new();
+        for ((_, self_arg), (_, actual_arg)) in imp_subs.iter().zip(subs.iter()) {
             match (self_arg, actual_arg) {
                 (GenericBinding::Type(self_ty), GenericBinding::Type(actual_ty)) => {
                     if let ast::Type::PathType(spt) = &self_ty.ty
@@ -2023,27 +2036,21 @@ fn explicit_copy_impl(
                         continue 'imp;
                     }
                 }
-                (GenericBinding::Text(self_txt), GenericBinding::Text(actual_txt)) => {
-                    if param_key.starts_with('\'') {
-                        if self_txt == "'static" && actual_txt != "'static" {
-                            continue 'imp;
-                        }
-                        if self_txt != "'_"
-                            && self_txt != "'static"
-                            && !imp_lifetimes.contains(self_txt)
-                        {
-                            continue 'imp;
-                        }
-                    } else if imp_consts.contains(self_txt) {
-                        if let Some((_, prev)) = matched_consts.iter().find(|(n, _)| n == self_txt)
-                        {
-                            if prev != actual_txt {
+                (GenericBinding::Lifetime(lt), GenericBinding::Lifetime(actual)) => {
+                    if lt != "'_" && lt != actual && !imp_lifetimes.contains(lt) {
+                        continue 'imp;
+                    }
+                }
+                (GenericBinding::Const(arg), GenericBinding::Const(actual)) => {
+                    if let Some(param) = arg.parameter(defs).filter(|p| imp_loc.contains(p)) {
+                        if let Some((_, prev)) = matched_consts.iter().find(|(p, _)| p == &param) {
+                            if !prev.same(defs, actual) {
                                 continue 'imp;
                             }
                         } else {
-                            matched_consts.push((self_txt.clone(), actual_txt.clone()));
+                            matched_consts.push((param, actual));
                         }
-                    } else if self_txt != actual_txt {
+                    } else if !arg.same(defs, actual) {
                         continue 'imp;
                     }
                 }
@@ -2120,7 +2127,7 @@ fn copy_type_memo(defs: &[Location], input: &ScopedType, memo: &mut CopyMemo) ->
                                     GenericBinding::Type(arg_scoped) => {
                                         copy_type_memo(defs, arg_scoped, memo)
                                     }
-                                    GenericBinding::Text(_) => true,
+                                    GenericBinding::Const(_) | GenericBinding::Lifetime(_) => true,
                                 });
                             derived || explicit_copy_impl(defs, &cur.site, d, &subs, memo)
                         } else {
@@ -2168,7 +2175,8 @@ pub(crate) fn lifetime_free_type(defs: &[Location], input: &ScopedType) -> bool 
                         .any(|tok| tok.text() == name)
                         || match bound {
                             GenericBinding::Type(st) => lifetime_free_type(defs, st),
-                            GenericBinding::Text(s) => !s.starts_with('\'') || s == "'static",
+                            GenericBinding::Const(_) => true,
+                            GenericBinding::Lifetime(s) => s == "'static",
                         }
                 })
         }

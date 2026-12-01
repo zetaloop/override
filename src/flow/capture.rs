@@ -1008,9 +1008,9 @@ impl Inspector<'_> {
         }
         if explicit.is_none()
             && let Some(recv) = m.receiver()
-            && let Some(ty) = self.expr_type(view, &recv).and_then(|st| {
-                resolve::ScopedType::resolve(self.defs, &st).to_ast(self.defs, at.edition)
-            })
+            && let Some(ty) = self
+                .expr_type(view, &recv)
+                .and_then(|st| resolve::ScopedType::resolve(self.defs, &st).to_ast(self.defs, at))
             && let Ok(ast::Expr::MethodCallExpr(synthetic)) =
                 fragment::expression(&format!("(() as {ty}).{}()", name.text()), at.edition)
         {
