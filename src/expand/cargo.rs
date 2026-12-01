@@ -299,50 +299,121 @@ impl Input {
                 units[i].deps.push((alias, seen[&key]));
             }
         }
-        let core = units.len();
-        let mut files = Vec::new();
-        let preludes = units
-            .iter()
-            .map(|u| u.edition)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|e| format!("pub mod rust_{e} {{pub use crate::*;}}"))
-            .collect::<String>();
-        for &(m, edition, text) in mbe::stdlib::SOURCES {
-            let (path, module, text) = if m == "core" {
-                (
-                    "/core/lib.rs".into(),
-                    "",
-                    format!("mod macros; pub mod panic; pub mod prelude {{{preludes}}}\n{text}"),
-                )
-            } else if let Some(s) = m.strip_prefix("core::") {
-                (format!("/core/{}.rs", s.replace("::", "/")), s, text.into())
-            } else {
-                continue;
-            };
-            files.push(File {
-                path: VfsPath::new_virtual_path(path),
-                module: module.into(),
-                conditions: Vec::new(),
-                syntax: crate::fragment::file(&text, edition)?,
+        std::thread_local! {
+            static STDLIB: std::cell::LazyCell<[Vec<File>; 3]> = std::cell::LazyCell::new(|| {
+                let preludes = [
+                    Edition::Edition2015,
+                    Edition::Edition2018,
+                    Edition::Edition2021,
+                    Edition::Edition2024,
+                ]
+                .into_iter()
+                .map(|e| format!("pub mod rust_{e} {{pub use crate::*;}}"))
+                .collect::<String>();
+                let mut stdlib = [Vec::new(), Vec::new(), Vec::new()];
+                for &(m, edition, text) in mbe::stdlib::SOURCES {
+                    let (slot, path, module, text) = match m {
+                        "core" => (
+                            0,
+                            "/core/lib.rs".into(),
+                            "",
+                            format!(
+                                "#![no_core]\nmod macros; pub mod panic; pub mod prelude {{{preludes}}}\n{text}"
+                            ),
+                        ),
+                        "alloc" => (
+                            1,
+                            "/alloc/lib.rs".into(),
+                            "",
+                            format!("#![no_std]\nextern crate self as alloc; mod macros;\n{text}"),
+                        ),
+                        "std" => (
+                            2,
+                            "/std/lib.rs".into(),
+                            "",
+                            format!(
+                                "extern crate self as std; mod macros; pub mod panic; pub mod thread; pub mod prelude {{{preludes}}}\n{text}"
+                            ),
+                        ),
+                        "std::thread" => (
+                            2,
+                            "/std/thread.rs".into(),
+                            "thread",
+                            format!("mod local;\n{text}"),
+                        ),
+                        _ if m.starts_with("core::") => {
+                            let s = &m["core::".len()..];
+                            (
+                                0,
+                                format!("/core/{}.rs", s.replace("::", "/")),
+                                s,
+                                text.into(),
+                            )
+                        }
+                        _ if m.starts_with("alloc::") => {
+                            let s = &m["alloc::".len()..];
+                            (
+                                1,
+                                format!("/alloc/{}.rs", s.replace("::", "/")),
+                                s,
+                                text.into(),
+                            )
+                        }
+                        _ if m.starts_with("std::") => {
+                            let s = &m["std::".len()..];
+                            (
+                                2,
+                                format!("/std/{}.rs", s.replace("::", "/")),
+                                s,
+                                text.into(),
+                            )
+                        }
+                        _ => continue,
+                    };
+                    stdlib[slot].push(File {
+                        path: VfsPath::new_virtual_path(path),
+                        module: module.into(),
+                        conditions: Vec::new(),
+                        syntax: crate::fragment::file(&text, edition)
+                            .expect("valid embedded stdlib source"),
+                    });
+                }
+                stdlib
             });
         }
+        let base = units.len();
+        let (core, alloc, std) = (base, base + 1, base + 2);
         for u in &mut units {
-            u.deps.push(("core".into(), core));
+            for (name, idx) in [("core", core), ("alloc", alloc), ("std", std)] {
+                if !u.deps.iter().any(|(a, _)| a == name) {
+                    u.deps.push((name.into(), idx));
+                }
+            }
         }
-        units.push(Unit {
-            files,
-            kind: base_db::TargetKind::Lib {
-                is_proc_macro: false,
-            },
-            root: VfsPath::new_virtual_path("/core/lib.rs".into()),
-            edition: Edition::Edition2024,
-            world: "core".into(),
-            available: Vec::new(),
-            fixed: Vec::new(),
-            deps: Vec::new(),
-            current: None,
-        });
+        let [core_files, alloc_files, std_files] = STDLIB.with(|s| (**s).clone());
+        for (name, files, deps) in [
+            ("core", core_files, Vec::new()),
+            ("alloc", alloc_files, vec![("core".into(), core)]),
+            (
+                "std",
+                std_files,
+                vec![("core".into(), core), ("alloc".into(), alloc)],
+            ),
+        ] {
+            units.push(Unit {
+                files,
+                kind: base_db::TargetKind::Lib {
+                    is_proc_macro: false,
+                },
+                root: VfsPath::new_virtual_path(format!("/{name}/lib.rs")),
+                edition: Edition::Edition2024,
+                world: name.into(),
+                available: Vec::new(),
+                fixed: Vec::new(),
+                deps,
+                current: None,
+            });
+        }
         Ok(units)
     }
 }

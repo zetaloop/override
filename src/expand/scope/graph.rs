@@ -104,6 +104,14 @@ impl CallGraph {
             inventory.push(Inventory::new(unit));
             let cfg = world.options(&unit.world);
             roots.push(SourceRoot::new_local(files));
+            let origin = if matches!(unit.world.as_str(), "core" | "alloc" | "std") {
+                CrateOrigin::Lang(base_db::LangCrateOrigin::from(unit.world.as_str()))
+            } else {
+                CrateOrigin::Local {
+                    repo: None,
+                    name: None,
+                }
+            };
             ids.push(graph.add_crate_root(
                 root?,
                 edition,
@@ -112,10 +120,7 @@ impl CallGraph {
                 cfg,
                 None,
                 Default::default(),
-                CrateOrigin::Local {
-                    repo: None,
-                    name: None,
-                },
+                origin,
                 vec![],
                 unit.kind,
                 cwd.clone(),
@@ -124,12 +129,18 @@ impl CallGraph {
         }
         for (i, u) in units.iter().enumerate() {
             for (alias, dep) in &u.deps {
+                let target_world = units[*dep].world.as_str();
+                let sysroot = matches!(target_world, "core" | "alloc" | "std");
+                let prelude =
+                    !sysroot || matches!(target_world, "core" | "std") || u.world == "std";
                 graph
                     .add_dep(
                         ids[i],
-                        base_db::DependencyBuilder::new(
+                        base_db::DependencyBuilder::with_prelude(
                             base_db::CrateName::new(alias).ok()?,
                             ids[*dep],
+                            prelude,
+                            sysroot,
                         ),
                     )
                     .ok()?;
@@ -140,6 +151,9 @@ impl CallGraph {
         let ids_map = change.apply(&mut db)?;
         let crates: Vec<_> = ids.iter().map(|id| ids_map[id]).collect();
         for (i, &krate) in crates.iter().enumerate() {
+            if matches!(units[i].world.as_str(), "core" | "alloc" | "std") {
+                continue;
+            }
             for (module, data) in crate_def_map(&db, krate).modules() {
                 let mut calls = data.scope.all_macro_calls().peekable();
                 if calls.peek().is_none() {
@@ -321,8 +335,10 @@ impl CallGraph {
             .get(&ast_id.file_id.original_file(db).file_id(db))
             .cloned()
             .unwrap_or_default();
-        loc.world = Some(self.world.clone());
-        loc.available(&loc.node);
+        if !matches!(loc.krate.as_str(), "core" | "alloc" | "std") {
+            loc.world = Some(self.world.clone());
+            loc.available(&loc.node);
+        }
         Some((loc.into(), id))
     }
 }
@@ -361,8 +377,10 @@ impl Inventory {
             modules,
             entries: Vec::new(),
         };
-        for file in &unit.files {
-            inventory.collect(&file.module, &file.conditions, file.syntax.clone());
+        if !matches!(unit.world.as_str(), "core" | "alloc" | "std") {
+            for file in &unit.files {
+                inventory.collect(&file.module, &file.conditions, file.syntax.clone());
+            }
         }
         inventory
     }
