@@ -27,6 +27,14 @@ const INPUT: u32 = 0;
 const DEFINITION: u32 = 1;
 const GENERATED: u32 = 2;
 
+pub(super) fn span_at(map: &SpanMap, offset: ra_ap_syntax::TextSize) -> Option<Span> {
+    map.spans_for_range(TextRange::new(
+        offset,
+        ra_ap_syntax::TextSize::new(u32::MAX),
+    ))
+    .next()
+}
+
 struct Origin<'a> {
     file: u32,
     edition: Edition,
@@ -41,10 +49,10 @@ impl SpanMapper for Origin<'_> {
                 file_id: EditionedFileId::new(FileId::from_raw(self.file), self.edition),
                 ast_id: ROOT_ERASED_FILE_AST_ID,
             },
-            ctx: self.parent.map_or_else(
-                || SyntaxContext::root(self.edition),
-                |p| p.span_at(range.start()).ctx,
-            ),
+            ctx: self
+                .parent
+                .and_then(|p| span_at(p, range.start()))
+                .map_or_else(|| SyntaxContext::root(self.edition), |s| s.ctx),
         }
     }
 }
@@ -261,7 +269,7 @@ impl Macros {
     fn origin(&self, mut view: usize, mut range: TextRange) -> Option<&Location> {
         while view != 0 {
             let v = &self.views[view - 1];
-            let span = v.expansion.map.span_at(range.start());
+            let span = span_at(&v.expansion.map, range.start())?;
             if span.anchor.file_id.file_id().index() == DEFINITION {
                 return Some(&v.definition);
             }
@@ -288,7 +296,7 @@ impl Macros {
     pub fn source_range(&self, mut view: usize, mut range: TextRange) -> Option<TextRange> {
         while let Some(i) = view.checked_sub(1) {
             let v = &self.views[i];
-            let span = v.expansion.map.span_at(range.start());
+            let span = span_at(&v.expansion.map, range.start())?;
             if span.anchor.file_id.file_id().index() != INPUT {
                 return None;
             }
@@ -308,7 +316,7 @@ impl Macros {
         let mut site = at;
         while let Some(i) = view.checked_sub(1) {
             let v = &self.views[i];
-            let span = v.expansion.map.span_at(range.start());
+            let span = span_at(&v.expansion.map, range.start())?;
             match span.anchor.file_id.file_id().index() {
                 INPUT => {
                     site = &v.site;
@@ -526,7 +534,7 @@ impl Macros {
         {
             let mut imports = imports.filter(|i| i.has_locals);
             let input_range = format.template().and_then(|t| {
-                let span = expansion.map.span_at(t.syntax().text_range().start());
+                let span = span_at(&expansion.map, t.syntax().text_range().start())?;
                 (span.anchor.file_id.file_id().index() == INPUT)
                     .then(|| self.source_range(parent, span.range))
                     .flatten()

@@ -4,7 +4,7 @@ use ra_ap_syntax::{
 use span::{EditionedFileId, FileId, Span};
 use syntax_bridge::{DocCommentDesugarMode, SpanMapper};
 
-use super::{GENERATED, INPUT, Macros, Origin, View, tokens, transcribe};
+use super::{GENERATED, INPUT, Macros, Origin, View, span_at, tokens, transcribe};
 use crate::{Result, flow::Edit};
 use std::ops::Range;
 
@@ -87,7 +87,8 @@ fn edited_tree(
 
 impl View {
     fn input_token(&self, token: &SyntaxToken) -> Result<SyntaxToken> {
-        let span = self.expansion.map.span_at(token.text_range().start());
+        let span = span_at(&self.expansion.map, token.text_range().start())
+            .ok_or("expanded token has no span")?;
         if span.anchor.file_id.file_id().index() != INPUT {
             return Err(format!(
                 "`{}` comes from the macro definition or builtin, not the call arguments",
