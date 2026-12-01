@@ -523,7 +523,7 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
     for (view, at, node, decl, name) in &refs {
         let info = inspector.decl_info(decl);
         let is_owned = inspector.owned_use(*view, at, node)?;
-        if is_owned && !info.is_copy && !immediate(a, c, *view, node) {
+        if is_owned && !info.is_copy && !immediate(&inspector, a, c, *view, node) {
             return Err(format!(
                 "moving `{name}` into the macro's execution scope can change when it is dropped"
             )
@@ -599,7 +599,13 @@ fn inspect(source: &Source, a: &Analysis, c: &Invocation, usage: Usage) -> Resul
     inspector.inspect_root(c.views.start, true, usage != Usage::Statement)
 }
 
-fn immediate(a: &Analysis, c: &Invocation, mut view: usize, node: &SyntaxNode) -> bool {
+fn immediate(
+    inspector: &Inspector,
+    a: &Analysis,
+    c: &Invocation,
+    mut view: usize,
+    node: &SyntaxNode,
+) -> bool {
     let mut n = node.clone();
     loop {
         while let Some(p) = n.parent() {
@@ -608,7 +614,8 @@ fn immediate(a: &Analysis, c: &Invocation, mut view: usize, node: &SyntaxNode) -
                 SyntaxKind::RETURN_EXPR
                 | SyntaxKind::EXPR_STMT
                 | SyntaxKind::PAREN_EXPR
-                | SyntaxKind::MACRO_EXPR => true,
+                | SyntaxKind::MACRO_EXPR
+                | SyntaxKind::CAST_EXPR => true,
                 SyntaxKind::BLOCK_EXPR => {
                     ast::BlockExpr::cast(p.clone()).is_some_and(|b| b.modifier().is_none())
                 }
@@ -622,6 +629,35 @@ fn immediate(a: &Analysis, c: &Invocation, mut view: usize, node: &SyntaxNode) -
                             .and_then(|f| f.expr())
                             .is_some_and(|e| matches!(e, ast::Expr::PathExpr(_)))
                 }
+                SyntaxKind::METHOD_CALL_EXPR => ast::MethodCallExpr::cast(p.clone())
+                    .and_then(|m| m.receiver())
+                    .is_some_and(|r| r.syntax() == &n),
+                SyntaxKind::ARRAY_EXPR => {
+                    ast::ArrayExpr::cast(p.clone()).is_some_and(|arr| match arr.kind() {
+                        ast::ArrayExprKind::ElementList(mut el) => {
+                            el.next().is_some_and(|e| e.syntax() == &n)
+                        }
+                        ast::ArrayExprKind::Repeat { initializer, .. } => {
+                            initializer.is_some_and(|e| e.syntax() == &n)
+                        }
+                    })
+                }
+                SyntaxKind::RECORD_EXPR_FIELD => ast::RecordExprField::cast(p.clone())
+                    .and_then(|f| f.expr())
+                    .is_some_and(|e| e.syntax() == &n),
+                SyntaxKind::RECORD_EXPR_FIELD_LIST => first(),
+                SyntaxKind::RECORD_EXPR => ast::RecordExprFieldList::can_cast(n.kind()),
+                SyntaxKind::LET_STMT => ast::LetStmt::cast(p.clone()).is_some_and(|stmt| {
+                    stmt.initializer().is_some_and(|e| e.syntax() == &n)
+                        && stmt.let_else().is_none()
+                        && stmt
+                            .pat()
+                            .is_some_and(|pat| inspector.pat_moves_all(view, &pat, false))
+                }),
+                SyntaxKind::MATCH_EXPR => ast::MatchExpr::cast(p.clone()).is_some_and(|m| {
+                    m.expr().is_some_and(|e| e.syntax() == &n)
+                        && inspector.moves_whole_scrutinee(view, &m)
+                }),
                 _ => false,
             };
             if !immediate {
@@ -639,6 +675,219 @@ fn immediate(a: &Analysis, c: &Invocation, mut view: usize, node: &SyntaxNode) -
 }
 
 impl Inspector<'_> {
+    fn view_site(&self, view: usize) -> Location {
+        let mut site = if view == 0 {
+            Location::root(self.source.root.clone(), self.source.edition)
+        } else {
+            self.analysis
+                .macros
+                .trees(view..view + 1)
+                .next()
+                .unwrap()
+                .2
+                .clone()
+        };
+        site.world = self.source.world.clone();
+        site
+    }
+
+    fn moves_whole_scrutinee(&self, view: usize, m: &ast::MatchExpr) -> bool {
+        let Some(list) = m.match_arm_list() else {
+            return false;
+        };
+        if list.arms().next().is_none() {
+            return false;
+        }
+        let allow_unit_variant = m.expr().is_some_and(|scrutinee| {
+            if let Some(st) = self.expr_type(view, &scrutinee) {
+                let resolved = resolve::ScopedType::resolve(self.defs, &st);
+                if let ast::Type::PathType(pt) = &resolved.ty
+                    && let Some(path) = pt.path()
+                {
+                    let name = resolve::path_name(&path);
+                    let hits = symbol::lookup(
+                        self.defs,
+                        &resolved.site,
+                        &name,
+                        Some(symbol::Namespace::Type),
+                        &mut Default::default(),
+                    );
+                    return match hits.as_slice() {
+                        [b] if b.unresolved.is_none() => {
+                            b.declaration.node.kind() == SyntaxKind::ENUM
+                                && !self.enum_has_drop_impl(&b.declaration)
+                        }
+                        _ => matches!(
+                            hits.first()
+                                .and_then(|b| b.unresolved.as_deref())
+                                .unwrap_or(&name)
+                                .trim_start_matches("::"),
+                            "Option"
+                                | "core::option::Option"
+                                | "std::option::Option"
+                                | "Result"
+                                | "core::result::Result"
+                                | "std::result::Result"
+                                | "Poll"
+                                | "core::task::Poll"
+                                | "std::task::Poll"
+                                | "ControlFlow"
+                                | "core::ops::ControlFlow"
+                                | "std::ops::ControlFlow"
+                        ),
+                    };
+                }
+            }
+            list.arms().any(|arm| {
+                matches!(
+                    arm.pat(),
+                    Some(ast::Pat::TupleStructPat(tp))
+                        if tp.path().is_some_and(|p| {
+                            matches!(
+                                resolve::path_name(&p).trim_start_matches("::"),
+                                "Some"
+                                    | "core::option::Option::Some"
+                                    | "std::option::Option::Some"
+                                    | "Ready"
+                                    | "core::task::Poll::Ready"
+                                    | "std::task::Poll::Ready"
+                            )
+                        })
+                )
+            })
+        });
+        list.arms().all(|arm| {
+            arm.guard().is_none()
+                && arm
+                    .pat()
+                    .is_some_and(|pat| self.pat_moves_all(view, &pat, allow_unit_variant))
+        })
+    }
+
+    fn enum_has_drop_impl(&self, target_decl: &Location) -> bool {
+        for imp_loc in self
+            .defs
+            .iter()
+            .filter(|d| d.node.kind() == SyntaxKind::IMPL)
+        {
+            let Some(imp) = ast::Impl::cast(imp_loc.node.clone()) else {
+                continue;
+            };
+            let Some(ast::Type::PathType(trait_pt)) = imp.trait_() else {
+                continue;
+            };
+            let Some(trait_path) = trait_pt.path() else {
+                continue;
+            };
+            let tname = resolve::path_name(&trait_path);
+            if !matches!(
+                tname.trim_start_matches("::"),
+                "Drop" | "core::ops::Drop" | "std::ops::Drop" | "core::ops::drop::Drop"
+            ) && !tname.ends_with("::Drop")
+            {
+                continue;
+            }
+            let Some(ast::Type::PathType(self_pt)) = imp.self_ty() else {
+                continue;
+            };
+            let Some(self_path) = self_pt.path() else {
+                continue;
+            };
+            let self_hits = symbol::lookup(
+                self.defs,
+                imp_loc,
+                &resolve::path_name(&self_path),
+                Some(symbol::Namespace::Type),
+                &mut Default::default(),
+            );
+            if matches!(self_hits.as_slice(), [sb] if sb.unresolved.is_none() && sb.declaration.same(target_decl))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pat_moves_all(&self, view: usize, pat: &ast::Pat, allow_unit_variant: bool) -> bool {
+        let site = self.view_site(view);
+        match pat {
+            ast::Pat::IdentPat(i) => {
+                if i.ref_token().is_some() {
+                    return false;
+                }
+                if i.pat().is_none()
+                    && i.mut_token().is_none()
+                    && let Some(name) = i.name()
+                {
+                    let hits = symbol::lookup(
+                        self.defs,
+                        &site,
+                        name.text(),
+                        Some(symbol::Namespace::Value),
+                        &mut Default::default(),
+                    );
+                    if hits.iter().any(|b| {
+                        b.unresolved.is_none() && b.declaration.node.kind() == SyntaxKind::CONST
+                    }) {
+                        return false;
+                    }
+                    if hits.iter().any(|b| {
+                        b.unresolved.is_none()
+                            && matches!(
+                                b.declaration.node.kind(),
+                                SyntaxKind::STRUCT | SyntaxKind::VARIANT
+                            )
+                    }) || matches!(name.text(), "None" | "Pending")
+                        && hits.iter().all(|b| b.unresolved.is_some())
+                    {
+                        return allow_unit_variant;
+                    }
+                }
+                i.pat()
+                    .as_ref()
+                    .is_none_or(|inner| self.pat_moves_all(view, inner, allow_unit_variant))
+            }
+            ast::Pat::PathPat(pp) => {
+                allow_unit_variant
+                    && pp.path().is_some_and(|path| {
+                        let hits = symbol::lookup(
+                            self.defs,
+                            &site,
+                            &resolve::path_name(&path),
+                            Some(symbol::Namespace::Value),
+                            &mut Default::default(),
+                        );
+                        !hits.iter().any(|b| {
+                            b.unresolved.is_none() && b.declaration.node.kind() == SyntaxKind::CONST
+                        })
+                    })
+            }
+            ast::Pat::ParenPat(p) => p
+                .pat()
+                .is_some_and(|inner| self.pat_moves_all(view, &inner, allow_unit_variant)),
+            ast::Pat::OrPat(o) => {
+                o.pats().next().is_some()
+                    && o.pats()
+                        .all(|inner| self.pat_moves_all(view, &inner, allow_unit_variant))
+            }
+            ast::Pat::TuplePat(t) => t
+                .fields()
+                .all(|f| self.pat_moves_all(view, &f, allow_unit_variant)),
+            ast::Pat::TupleStructPat(t) => t
+                .fields()
+                .all(|f| self.pat_moves_all(view, &f, allow_unit_variant)),
+            ast::Pat::RecordPat(r) => r.record_pat_field_list().is_some_and(|l| {
+                l.rest_pat().is_none()
+                    && l.fields().all(|f| {
+                        f.pat().is_some_and(|inner| {
+                            self.pat_moves_all(view, &inner, allow_unit_variant)
+                        })
+                    })
+            }),
+            _ => false,
+        }
+    }
+
     fn in_return_borrow(
         &self,
         mut view: usize,
