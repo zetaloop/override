@@ -111,19 +111,11 @@ impl Contract {
         let mut uses = Vec::new();
         for a in cases {
             for exit in &a.exits {
-                if let Some(e) = common
+                if !common
                     .exits
                     .iter()
-                    .find(|e| e.matches(&exit.action, &exit.target))
+                    .any(|e| e.matches(&exit.action, &exit.target))
                 {
-                    if e.ty != exit.ty {
-                        return Err(format!(
-                            "exit type depends on cfg: {:?} or {:?}",
-                            e.ty, exit.ty
-                        )
-                        .into());
-                    }
-                } else {
                     common.exits.push(exit.clone())
                 }
             }
@@ -142,6 +134,31 @@ impl Contract {
         if let Some(library) = library {
             common.root.clone_from(&library.path);
             common.import.clone_from(&library.import);
+        }
+        for e in &mut common.exits {
+            let variants = cases
+                .iter()
+                .filter_map(|&a| {
+                    Some((
+                        a,
+                        a.exits
+                            .iter()
+                            .find(|j| e.matches(&j.action, &j.target))?
+                            .ty
+                            .as_deref(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if variants.iter().any(|(_, ty)| ty.is_some()) {
+                let rows = variants
+                    .into_iter()
+                    .map(|(a, ty)| (a, ty.unwrap_or("()").to_owned()))
+                    .collect::<Vec<_>>();
+                e.ty = Some(
+                    choose(&rows, &common.root)
+                        .ok_or("exit types cannot be distinguished by a caller cfg")?,
+                );
+            }
         }
         for u in uses {
             let g = guard(cases, |a| a.uses.contains(&u)).ok_or_else(|| {

@@ -131,6 +131,24 @@ impl CallGraph {
         self.scope.db.is_shared()
     }
 
+    pub(crate) fn observe_value(&self, at: &Location, expr: &ast::Expr) {
+        let Some(unit) = self.inventory.iter().position(|u| u.owner == at.krate) else {
+            return;
+        };
+        for path in expr.syntax().descendants().filter_map(ast::Path::cast) {
+            if path.parent_path().is_none()
+                && let Some(ns) = crate::symbol::path_namespace(&path)
+            {
+                self.observe(
+                    unit,
+                    &crate::resolve::path_name(&path),
+                    &at.at(path.syntax().clone()),
+                    Some(ns),
+                );
+            }
+        }
+    }
+
     pub(in crate::expand) fn binding_names(
         &self,
         at: &Location,
@@ -146,17 +164,42 @@ impl CallGraph {
         }
     }
 
-    pub fn new(source: &Source, site: &Location, units: &[Unit]) -> Option<Self> {
+    fn new(source: &Source, site: &Location, mut units: Vec<Unit>) -> Option<Self> {
         use salsa::Setter as _;
         let f = site.ancestors().into_iter().find_map(ast::Fn::cast)?;
-        #[cfg(feature = "build")]
-        let shared = source
-            .input
-            .as_ref()
-            .filter(|i| !i.session.0.borrow().busy)
-            .map(|i| i.session.clone());
-        #[cfg(not(feature = "build"))]
-        let shared: Option<Session> = None;
+        let base = units.len();
+        let libraries = if source.world.as_ref().is_none_or(|c| c.sysroot.get()) {
+            hir::sysroot::CRATES
+        } else {
+            &[]
+        };
+        for (i, &(name, edition, _)) in libraries.iter().enumerate() {
+            units.push(Unit {
+                files: Vec::new(),
+                kind: TargetKind::Lib {
+                    is_proc_macro: false,
+                },
+                root: VfsPath::new_virtual_path(format!("/{name}/src/lib.rs")),
+                edition,
+                world: name.into(),
+                available: Vec::new(),
+                fixed: Vec::new(),
+                deps: Vec::new(),
+                current: None,
+            });
+            for u in &mut units[..base] {
+                if !u.deps.iter().any(|(alias, _)| alias == name) {
+                    u.deps.push((name.into(), base + i));
+                }
+            }
+            units[base + i].deps.extend(
+                hir::sysroot::CRATES[..i]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &(n, _, _))| (n.into(), base + j)),
+            );
+        }
+        let shared = (!source.session.0.borrow().busy).then(|| source.session.clone());
         let active = shared.clone().unwrap_or_default();
         let (mut db, ws, cwd) = {
             let mut state = active.0.borrow_mut();
@@ -196,7 +239,8 @@ impl CallGraph {
             let mut state = active.0.borrow_mut();
             for (idx, unit) in units.iter().enumerate() {
                 let edition = unit.edition;
-                let sysroot = matches!(unit.world.as_str(), "core" | "alloc" | "std");
+                let library = idx.checked_sub(base).map(|i| hir::sysroot::CRATES[i].2);
+                let sysroot = library.is_some();
                 let durability = if sysroot {
                     Durability::HIGH
                 } else {
@@ -214,18 +258,19 @@ impl CallGraph {
                 let root_id = SourceRootId(root_idx as u32);
                 let mut unit_fids = Vec::new();
                 let mut files = FileSet::default();
-                let mut root = None;
+                let mut root = library.and_then(|_| {
+                    state
+                        .files
+                        .get(&(root_id, unit.root.clone()))
+                        .map(|(id, _)| *id)
+                });
+                let registered = root.is_some();
                 let mut loaded = std::collections::HashSet::new();
                 let mut dirty_texts = Vec::new();
-                for file in &unit.files {
-                    let p = &file.path;
-                    if !loaded.insert(p) {
-                        continue;
+                let mut register = |p: &VfsPath, text: std::rc::Rc<str>, module: Option<&str>| {
+                    if !loaded.insert(p.clone()) {
+                        return;
                     }
-                    let text: std::rc::Rc<str> = match &file.text {
-                        Some(rc) => rc.clone(),
-                        None => file.syntax.to_string().into(),
-                    };
                     let key = (root_id, p.clone());
                     let id = if let Some((existing, old)) = state.files.get_mut(&key) {
                         let fid = *existing;
@@ -244,7 +289,9 @@ impl CallGraph {
                     };
                     unit_fids.push(id);
                     files.insert(id, p.clone());
-                    modules.insert(id, file.module.clone());
+                    if let Some(module) = module {
+                        modules.insert(id, module.to_owned());
+                    }
                     let current = idx == 0 && unit.current.as_ref() == Some(p);
                     if current {
                         caller_info = Some((id, edition));
@@ -255,8 +302,24 @@ impl CallGraph {
                     if p == &unit.root {
                         root = Some(id);
                     }
+                };
+                for file in &unit.files {
+                    let text = file
+                        .text
+                        .clone()
+                        .unwrap_or_else(|| file.syntax.to_string().into());
+                    register(&file.path, text, Some(&file.module));
                 }
-                if state.roots[root_idx].1 != unit_fids {
+                if !registered && let Some(files) = library {
+                    for &(path, text) in files {
+                        register(
+                            &VfsPath::new_virtual_path(format!("/{path}")),
+                            text.into(),
+                            None,
+                        );
+                    }
+                }
+                if !registered && state.roots[root_idx].1 != unit_fids {
                     state.roots[root_idx].1 = unit_fids.clone();
                     let sr = if sysroot {
                         SourceRoot::new_library(files)
@@ -395,7 +458,7 @@ impl CallGraph {
             let world = source.world.clone().unwrap_or_default();
             if let Some(context) = &world.site {
                 let units = input.graph(source, &world, context)?;
-                return Ok(Self::new(source, site, &units));
+                return Ok(Self::new(source, site, units));
             }
             if !world.discover(source)? {
                 return Ok(None);
@@ -458,7 +521,7 @@ impl CallGraph {
             i
         }
         add(source, &mut units, &mut ids);
-        Ok(Self::new(source, site, &units))
+        Ok(Self::new(source, site, units))
     }
 
     pub fn binding(
@@ -762,6 +825,10 @@ impl Observer<'_> {
                 .requested
                 .borrow_mut()
                 .insert((inv.owner.clone(), ext.to_owned()));
+        } else if !inv.edges.iter().any(|(alias, _)| alias == ext)
+            && hir::sysroot::CRATES.iter().any(|(name, _, _)| *name == ext)
+        {
+            self.graph.world.sysroot.set(true);
         }
         inv.edges
             .iter()

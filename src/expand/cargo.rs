@@ -1,5 +1,4 @@
-pub(crate) use super::scope::Session;
-use super::scope::{File, Unit};
+use super::scope::{File, Session, Unit};
 use crate::condition::{Case, Predicate};
 use crate::{Result, Source};
 use base_db::{AbsPathBuf, VfsPath};
@@ -75,7 +74,7 @@ impl Input {
                 root,
                 edition,
                 Some((&edited, source)),
-                &self.session,
+                &source.session,
             )?
             .into();
             let mut routes = BTreeMap::<_, Vec<Predicate>>::new();
@@ -145,7 +144,7 @@ impl Input {
                     }
                     files
                 } else {
-                    Modules::load(&dir, root, edition, None, &self.session)?
+                    Modules::load(&dir, root, edition, None, &src.session)?
                 };
                 let kind = if target.is_custom_build() {
                     base_db::TargetKind::BuildScript
@@ -306,123 +305,6 @@ impl Input {
             for (alias, key) in edges {
                 units[i].deps.push((alias, seen[&key]));
             }
-        }
-        std::thread_local! {
-            static STDLIB: std::cell::LazyCell<[Vec<File>; 3]> = std::cell::LazyCell::new(|| {
-                let preludes = [
-                    Edition::Edition2015,
-                    Edition::Edition2018,
-                    Edition::Edition2021,
-                    Edition::Edition2024,
-                ]
-                .into_iter()
-                .map(|e| format!("pub mod rust_{e} {{pub use crate::*;}}"))
-                .collect::<String>();
-                let mut stdlib = [Vec::new(), Vec::new(), Vec::new()];
-                for &(m, edition, text) in mbe::stdlib::SOURCES {
-                    let (slot, path, module, text) = match m {
-                        "core" => (
-                            0,
-                            "/core/lib.rs".into(),
-                            "",
-                            format!(
-                                "#![no_core]\nmod macros; pub mod panic; pub mod prelude {{{preludes}}}\n{text}"
-                            ),
-                        ),
-                        "alloc" => (
-                            1,
-                            "/alloc/lib.rs".into(),
-                            "",
-                            format!("#![no_std]\nextern crate self as alloc; mod macros;\n{text}"),
-                        ),
-                        "std" => (
-                            2,
-                            "/std/lib.rs".into(),
-                            "",
-                            format!(
-                                "extern crate self as std; mod macros; pub mod panic; pub mod thread; pub mod prelude {{{preludes}}}\n{text}"
-                            ),
-                        ),
-                        "std::thread" => (
-                            2,
-                            "/std/thread.rs".into(),
-                            "thread",
-                            format!("mod local;\n{text}"),
-                        ),
-                        _ if m.starts_with("core::") => {
-                            let s = &m["core::".len()..];
-                            (
-                                0,
-                                format!("/core/{}.rs", s.replace("::", "/")),
-                                s,
-                                text.into(),
-                            )
-                        }
-                        _ if m.starts_with("alloc::") => {
-                            let s = &m["alloc::".len()..];
-                            (
-                                1,
-                                format!("/alloc/{}.rs", s.replace("::", "/")),
-                                s,
-                                text.into(),
-                            )
-                        }
-                        _ if m.starts_with("std::") => {
-                            let s = &m["std::".len()..];
-                            (
-                                2,
-                                format!("/std/{}.rs", s.replace("::", "/")),
-                                s,
-                                text.into(),
-                            )
-                        }
-                        _ => continue,
-                    };
-                    let syntax = crate::fragment::file(&text, edition)
-                        .expect("valid embedded stdlib source");
-                    stdlib[slot].push(File {
-                        path: VfsPath::new_virtual_path(path),
-                        module: module.into(),
-                        conditions: Vec::new(),
-                        text: Some(text.into()),
-                        syntax,
-                    });
-                }
-                stdlib
-            });
-        }
-        let base = units.len();
-        let (core, alloc, std) = (base, base + 1, base + 2);
-        for u in &mut units {
-            for (name, idx) in [("core", core), ("alloc", alloc), ("std", std)] {
-                if !u.deps.iter().any(|(a, _)| a == name) {
-                    u.deps.push((name.into(), idx));
-                }
-            }
-        }
-        let [core_files, alloc_files, std_files] = STDLIB.with(|s| (**s).clone());
-        for (name, files, deps) in [
-            ("core", core_files, Vec::new()),
-            ("alloc", alloc_files, vec![("core".into(), core)]),
-            (
-                "std",
-                std_files,
-                vec![("core".into(), core), ("alloc".into(), alloc)],
-            ),
-        ] {
-            units.push(Unit {
-                files,
-                kind: base_db::TargetKind::Lib {
-                    is_proc_macro: false,
-                },
-                root: VfsPath::new_virtual_path(format!("/{name}/lib.rs")),
-                edition: Edition::Edition2024,
-                world: name.into(),
-                available: Vec::new(),
-                fixed: Vec::new(),
-                deps,
-                current: None,
-            });
         }
         Ok(units)
     }

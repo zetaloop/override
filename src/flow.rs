@@ -15,6 +15,7 @@ mod capture;
 mod conditional;
 mod imports;
 mod library;
+mod lifetime;
 pub(crate) use library::module_scope;
 
 #[cfg(feature = "expand")]
@@ -85,6 +86,124 @@ struct Jump {
     target: Location,
     action: Action,
     view: usize,
+}
+
+impl Jump {
+    fn same_exit(&self, other: &Self) -> bool {
+        std::mem::discriminant(&self.action) == std::mem::discriminant(&other.action)
+            && self.target.same(&other.target)
+    }
+
+    fn operand(&self) -> Option<ast::Expr> {
+        match self.action {
+            Action::Return => ast::ReturnExpr::cast(self.location.node.clone())?.expr(),
+            Action::Break(_) => ast::BreakExpr::cast(self.location.node.clone())?.expr(),
+            Action::Continue(_) => None,
+        }
+    }
+
+    fn value_type(
+        &self,
+        source: &Source,
+        jumps: &[Self],
+        macros: &mut Macros,
+        imports: &Imports,
+        library: &str,
+    ) -> Result<Option<String>> {
+        let returning = matches!(self.action, Action::Return);
+        if matches!(self.action, Action::Continue(_)) {
+            return Ok(None);
+        }
+        let values: Vec<_> = jumps
+            .iter()
+            .filter(|j| self.same_exit(j))
+            .map(|j| (j, j.operand()))
+            .collect();
+        if !returning && values.iter().all(|(_, v)| v.is_none()) {
+            return Ok(None);
+        }
+        let destination = &imports.destination;
+        let declared = if returning {
+            return_type(&self.target)
+        } else {
+            resolve::expected_type(&self.target)
+        };
+        if let Some(ty) = declared
+            .and_then(|ty| resolve::retarget_type(source, &self.target, destination, ty, library))
+        {
+            return Ok(Some(ty.to_string()));
+        }
+        if values.iter().any(|(_, v)| v.is_none()) {
+            return Ok(Some("()".into()));
+        }
+        let mut parameters = values.iter().map(|(j, v)| {
+            (j.view == 0).then_some(())?;
+            imports
+                .parameter_value(&j.location, v.as_ref()?)
+                .map(|t| t.to_string())
+        });
+        let parameter = parameters
+            .next()
+            .flatten()
+            .filter(|ty| parameters.all(|p| p.as_ref() == Some(ty)));
+        let (jump, expression) = &values[0];
+        let defs = resolve::declarations(source)
+            .into_iter()
+            .map(|(_, at)| at)
+            .collect::<Vec<_>>();
+        let spelling = expression
+            .as_ref()
+            .and_then(|expr| resolve::scoped_value_type(source, &defs, &jump.location, expr));
+        let written = || {
+            Some(
+                spelling
+                    .as_ref()?
+                    .write_type(&defs, destination, library)?
+                    .to_string(),
+            )
+        };
+        #[cfg(feature = "expand")]
+        if self.target.file_root() == &source.root
+            && source
+                .world
+                .as_ref()
+                .is_none_or(|w| w.sysroot.replace(true))
+            && macros.load_scope(source, destination)?
+            && let Some(ty) = macros.graph().and_then(|g| {
+                for (j, value) in &values {
+                    if let Some(expr) = value {
+                        g.observe_value(&j.location, expr);
+                    }
+                }
+                let s = macros.scope()?;
+                s.exit_type(
+                    &self.target,
+                    values.iter().map(|(j, e)| {
+                        (j.view == 0).then_some(())?;
+                        Some(j.location.at(e.as_ref()?.syntax().clone()).range())
+                    }),
+                    parameter.as_deref(),
+                    spelling.as_ref().map(|s| &s.ty),
+                    written,
+                )
+            })
+            && let Some(ty) = values.iter().find_map(|(j, e)| {
+                resolve::inferred_type(&ty, e.as_ref()?, &j.location, destination, &defs, library)
+            })
+        {
+            return Ok(Some(ty));
+        }
+        #[cfg(not(feature = "expand"))]
+        let _ = macros;
+        parameter.or_else(written).map(Some).ok_or_else(|| {
+            format!(
+                "{} value needs a type in its destination or expression at {:?}",
+                if returning { "return" } else { "break" },
+                self.location.range()
+            )
+            .into()
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -568,7 +687,7 @@ impl Analysis {
             return Ok(Self::default());
         }
         let Exits {
-            macros,
+            mut macros,
             jumps,
             tries,
             mut imports,
@@ -628,91 +747,23 @@ impl Analysis {
         if options.control_flow {
             for jump in &jumps {
                 if !exits.iter().any(|e| e.matches(&jump.action, &jump.target)) {
-                    let ty = match &jump.action {
-                        Action::Return => {
-                            let expression = ast::ReturnExpr::cast(jump.location.node.clone())
-                                .and_then(|expression| expression.expr());
-                            Some(
-                                if let Some(ty) = return_type(&jump.target)
-                                    .and_then(|ty| {
-                                        resolve::retarget_type(
-                                            source,
-                                            &jump.target,
-                                            &imports.destination,
-                                            ty,
-                                            root,
-                                        )
+                    let ty = jump
+                        .value_type(source, &jumps, &mut macros, &imports, root)?
+                        .map(|ty| {
+                            lifetime::output(ty, signature, &jump.location).map_err(|e| {
+                                let sites = jumps
+                                    .iter()
+                                    .filter(|j| jump.same_exit(j))
+                                    .map(|j| {
+                                        let at =
+                                            macros.parents(j.view).last().unwrap_or(&j.location);
+                                        format!("`{}` at {:?}", at.node, at.range())
                                     })
-                                    .or_else(|| {
-                                        expression.as_ref().and_then(|expression| {
-                                            resolve::value_type(
-                                                source,
-                                                &jump.location,
-                                                &imports.destination,
-                                                expression,
-                                                root,
-                                            )
-                                        })
-                                    })
-                                {
-                                    ty.to_string()
-                                } else if expression.is_none() {
-                                    "()".to_owned()
-                                } else {
-                                    return Err("return value needs a declared type in its enclosing signature or expression".into());
-                                },
-                            )
-                        }
-                        Action::Break(_) => {
-                            let breaks = jumps
-                                .iter()
-                                .filter(|candidate| {
-                                    matches!(candidate.action, Action::Break(_))
-                                        && candidate.target.same(&jump.target)
-                                })
-                                .map(|candidate| {
-                                    (
-                                        candidate,
-                                        ast::BreakExpr::cast(candidate.location.node.clone())
-                                            .and_then(|expression| expression.expr()),
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            breaks
-                                .iter()
-                                .find_map(|(candidate, expression)| {
-                                    expression.as_ref().map(|expression| (*candidate, expression))
-                                })
-                                .map(|(candidate, expression)| {
-                                    if breaks.iter().any(|(_, expression)| expression.is_none()) {
-                                        return Ok("()".to_owned());
-                                    }
-                                    resolve::expected_type(&candidate.target)
-                                        .and_then(|ty| {
-                                            resolve::retarget_type(
-                                                source,
-                                                &candidate.target,
-                                                &imports.destination,
-                                                ty, root,
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            resolve::value_type(
-                                                source,
-                                                &candidate.location,
-                                                &imports.destination,
-                                                expression, root,
-                                            )
-                                        })
-                                        .map(|ty| ty.to_string())
-                                        .ok_or(
-                                            "break value needs a declared type in its destination or expression",
-                                        )
-                                })
-                                .transpose()?
-                        }
-                        Action::Continue(_) => None,
-                    };
+                                    .collect::<Vec<_>>();
+                                format!("{}: {e}", sites.join(", "))
+                            })
+                        })
+                        .transpose()?;
                     exits.push(Exit {
                         action: jump.action.clone(),
                         target: jump.target.clone(),
@@ -726,7 +777,6 @@ impl Analysis {
         let retained = imports.partition(region, &mut changes, &definitions)?;
         #[cfg(feature = "expand")]
         let (macros, names) = {
-            let mut macros = macros;
             let names = region
                 .first()
                 .filter(|_| needs_names(!exits.is_empty(), !bindings.is_empty(), region))

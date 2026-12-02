@@ -24,14 +24,12 @@ use hir_expand::{
     mod_path::{ModPath, PathKind},
     name::Name,
 };
-use ra_ap_syntax::{AstNode, TextRange, TextSize, ast, ast::HasName};
+use ra_ap_syntax::{AstNode, SyntaxNode, TextRange, TextSize, ast, ast::HasName};
 use salsa::Durability;
 use triomphe::Arc;
 
 mod graph;
-pub(crate) use graph::CallGraph;
-#[cfg(feature = "build")]
-pub(crate) use graph::Session;
+pub(crate) use graph::{CallGraph, Session};
 #[cfg(feature = "build")]
 pub(super) use graph::{File, Unit};
 
@@ -51,6 +49,7 @@ impl fmt::Debug for Db {
 }
 #[salsa::db]
 impl salsa::Database for Db {}
+hir::impl_hir_database!(Db);
 #[salsa::db]
 impl SourceDatabase for Db {
     fn file_text(&self, id: FileId) -> FileText {
@@ -117,9 +116,73 @@ pub(crate) struct Scope {
     expressions: Vec<(TextRange, ExprId)>,
 }
 
+fn at_range<N: AstNode>(root: &SyntaxNode, range: TextRange) -> Option<N> {
+    if !root.text_range().contains_range(range) {
+        return None;
+    }
+    ra_ap_syntax::algo::find_node_at_range::<N>(root, range)
+        .filter(|n| n.syntax().text_range() == range)
+}
+
 impl Scope {
     pub fn new(source: &Source, owner: &Location) -> EditResult<Option<Self>> {
         Ok(CallGraph::for_source(source, owner)?.map(|g| g.scope))
+    }
+
+    pub fn exit_type(
+        &self,
+        target: &Location,
+        operands: impl Iterator<Item = Option<TextRange>>,
+        parameter: Option<&str>,
+        spelling: Option<&ast::Type>,
+        written: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        use hir::HirDisplay;
+        use hir_def::HasModule;
+        let db: &Db = &self.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let root = sema.parse_or_expand(self.file);
+            let expr = at_range::<ast::Expr>(&root, target.range())?;
+            let mut ty = sema.type_of_expr(&expr)?.original;
+            if let ast::Expr::ClosureExpr(closure) = &expr {
+                ty = ty.as_callable(db)?.return_type();
+                if closure.async_token().is_some() {
+                    ty = ty.future_output(db)?;
+                }
+            } else if matches!(&expr, ast::Expr::BlockExpr(b) if b.async_token().is_some()) {
+                ty = ty.future_output(db)?;
+            }
+            let operands = operands
+                .map(|r| {
+                    let expr = at_range(&root, r?)?;
+                    Some(sema.type_of_expr(&expr)?.original)
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some((first, rest)) = operands.as_deref().and_then(|ops| ops.split_first())
+                && rest.iter().all(|v| v == first)
+                && (first == &ty
+                    || first
+                        .as_reference()
+                        .zip(ty.as_reference())
+                        .is_some_and(|(a, b)| a == b))
+            {
+                if let Some(parameter) = parameter {
+                    return Some(parameter.to_owned());
+                }
+                ty = first.clone();
+            }
+            if let Some(original) = spelling
+                && original.syntax().ancestors().last().as_ref() == Some(target.file_root())
+                && let Some(declared) = at_range(&root, original.syntax().text_range())
+                && sema.resolve_type(&declared).as_ref() == Some(&ty)
+                && let Some(text) = written()
+            {
+                return Some(text);
+            }
+            ty.display_source_code(db, self.owner.module(db), false)
+                .ok()
+        })
     }
 
     fn in_file(

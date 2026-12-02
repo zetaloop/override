@@ -627,7 +627,12 @@ impl ScopedType {
         self.write_type(defs, target, "::core")
     }
 
-    fn write_type(&self, defs: &[Location], target: &Location, library: &str) -> Option<ast::Type> {
+    pub(crate) fn write_type(
+        &self,
+        defs: &[Location],
+        target: &Location,
+        library: &str,
+    ) -> Option<ast::Type> {
         fragment::ty(
             &self.render(
                 defs,
@@ -985,6 +990,80 @@ pub(crate) fn retarget_type(
         site.clone()
     };
     ScopedType::new(&origin, ty).write_type(&defs, target, library)
+}
+
+#[cfg(feature = "expand")]
+pub(crate) fn inferred_type(
+    text: &str,
+    expr: &ast::Expr,
+    at: &Location,
+    target: &Location,
+    defs: &[Location],
+    library: &str,
+) -> Option<String> {
+    fn render(
+        ty: &ast::Type,
+        expr: &ast::Expr,
+        at: &Location,
+        target: &Destination<'_>,
+        defs: &[Location],
+    ) -> Option<String> {
+        if !ty.syntax().descendants().any(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::INFER_TYPE | SyntaxKind::UNDERSCORE_EXPR
+            )
+        }) {
+            return Some(ty.to_string());
+        }
+        let (ast::Type::ArrayType(array), ast::Expr::ArrayExpr(values)) = (ty, expr) else {
+            return None;
+        };
+        let (element, length) = match values.kind() {
+            ast::ArrayExprKind::Repeat {
+                initializer,
+                repeat,
+            } => {
+                let n = repeat?;
+                let length = constant::Argument::new(
+                    &at.at(n.syntax().clone()),
+                    n.syntax().clone(),
+                    Default::default(),
+                )
+                .render_expr(defs, target)?;
+                (initializer, length)
+            }
+            ast::ArrayExprKind::ElementList(elements) => {
+                let mut elements = elements.filter(|e| at.available(e.syntax()));
+                let first = elements.next();
+                let length = elements.count() + usize::from(first.is_some());
+                (first, length.to_string())
+            }
+        };
+        let element_ty = array.ty()?;
+        let element = match element {
+            Some(e) => render(&element_ty, &e, at, target, defs)?,
+            None if !element_ty
+                .syntax()
+                .descendants()
+                .any(|n| ast::InferType::can_cast(n.kind())) =>
+            {
+                element_ty.to_string()
+            }
+            None => return None,
+        };
+        Some(format!("[{element}; {length}]"))
+    }
+    render(
+        &fragment::ty(text, target.edition).ok()?,
+        expr,
+        at,
+        &Destination {
+            site: target,
+            library,
+        },
+        defs,
+    )
 }
 
 pub(crate) fn value_type(

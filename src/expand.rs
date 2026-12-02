@@ -21,7 +21,7 @@ mod builtin;
 pub(crate) mod cargo;
 mod project;
 mod scope;
-pub(crate) use scope::{CallGraph, Scope};
+pub(crate) use scope::{CallGraph, Scope, Session};
 
 const INPUT: u32 = 0;
 const DEFINITION: u32 = 1;

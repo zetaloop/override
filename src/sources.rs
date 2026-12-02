@@ -20,7 +20,7 @@ const MARKER: &str = ".override-source";
 pub struct Sources {
     target: Option<Target>,
     #[cfg(feature = "expand")]
-    session: crate::expand::cargo::Session,
+    session: crate::expand::Session,
     package: Package,
     directory: PathBuf,
     edition: Edition,
@@ -242,13 +242,15 @@ impl Sources {
     fn source(&self, path: &Path) -> Result<(String, Source)> {
         let original = fs::read_to_string(path)?;
         let mut source = Source::parse(&original, self.edition)?;
+        #[cfg(feature = "expand")]
+        {
+            source.session = self.session.clone();
+        }
         source.input = Some(Input {
             package: self.package.clone(),
             target: self.target.clone(),
             directory: self.directory.clone(),
             file: path.strip_prefix(&self.directory)?.into(),
-            #[cfg(feature = "expand")]
-            session: self.session.clone(),
         });
         Ok((original, source))
     }
@@ -294,6 +296,4 @@ pub(crate) struct Input {
     pub target: Option<Target>,
     pub directory: PathBuf,
     pub file: PathBuf,
-    #[cfg(feature = "expand")]
-    pub session: crate::expand::cargo::Session,
 }

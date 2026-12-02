@@ -144,6 +144,8 @@ pub(crate) struct Case {
     #[cfg(feature = "expand")]
     pub requested: Rc<RefCell<std::collections::BTreeSet<Key>>>,
     #[cfg(feature = "expand")]
+    pub sysroot: std::cell::Cell<bool>,
+    #[cfg(feature = "expand")]
     pub fixed: RefCell<Facts>,
     #[cfg(feature = "expand")]
     pub impossible: std::cell::Cell<bool>,
@@ -201,6 +203,8 @@ impl Case {
             let case = Rc::new(seed);
             #[cfg(feature = "expand")]
             let edges = case.requested.borrow().len();
+            #[cfg(feature = "expand")]
+            let sysroot = case.sysroot.get();
             #[cfg(all(feature = "build", feature = "expand"))]
             let reachable = case.site.as_ref().is_none_or(|site| {
                 for f in &site.target.required_features {
@@ -225,10 +229,13 @@ impl Case {
                 continue;
             }
             #[cfg(feature = "expand")]
-            if edges != case.requested.borrow().len() && case.next.borrow().is_none() {
+            if (edges != case.requested.borrow().len() || sysroot != case.sysroot.get())
+                && case.next.borrow().is_none()
+            {
                 pending.push(Self {
                     configuration: case.configuration.clone(),
                     requested: case.requested.clone(),
+                    sysroot: case.sysroot.clone(),
                     ..Self::default()
                 });
                 continue;

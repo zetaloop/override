@@ -341,6 +341,20 @@ impl Imports {
         symbol::locals(&self.helper, head, Some(ns)).is_some()
     }
 
+    pub(super) fn parameter_value(&self, at: &Location, expr: &ast::Expr) -> Option<ast::Type> {
+        let ast::Expr::PathExpr(p) = expr else {
+            return None;
+        };
+        let name = p.path()?.as_single_name_ref()?;
+        let ns = Some(Namespace::Value);
+        let (original, _) = symbol::locals(&at.at(p.syntax().clone()), name.text(), ns)?;
+        if self.moved.contains(&original) {
+            return None;
+        }
+        let (parameter, _) = symbol::locals(&self.helper, name.text(), ns)?;
+        ast::Param::cast(parameter.node.parent()?)?.ty()
+    }
+
     fn direct_leaf(&self, tree: &ast::UseTree) -> bool {
         tree.syntax()
             .ancestors()

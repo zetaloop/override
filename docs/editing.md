@@ -310,6 +310,8 @@ source
 
 `control_flow()` carries `return`, `break` and `continue` jumps that leave the selection through `core::ops::ControlFlow` (generating an exit enum such as `ParseItemExit` when multiple exit kinds are present) and replays them at the call site. `propagate()` wraps the helper's result in the enclosing `Result`, `Option` or `ControlFlow` container and appends `?` to the call; combining both produces a return type such as `Result<ControlFlow<Exit, Output>, Error>`.
 
+The helper signature describes the normal return. If an exit can borrow either of two inputs, their parameters can share a lifetime, or the signature can name a result lifetime with bounds such as `where 'a: 'r, 'b: 'r`.
+
 Enable the `expand` Cargo feature when extracted code exits or binds variables through macros. Standard library macros are built in, [prepared sources](patches.md#editing-across-files) resolve macros across Cargo dependencies, and standalone `Source` instances can register macro crates with `source.add_dependency("telemetry", library)?`.
 
 `add_dependency` also accepts Rust source text in the caller's edition, for example `source.add_dependency("wire", "pub struct Id(pub u32);")?`. Pass a parsed `Source` for another edition.
