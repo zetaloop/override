@@ -45,7 +45,6 @@ pub(super) fn check(source: &Source, a: &Analysis, c: &Invocation, usage: Usage)
     };
     if let Some(world) = &a.world {
         Case::each(std::slice::from_ref(&world.configuration), |case| {
-            #[cfg(feature = "expand")]
             case.fixed.borrow_mut().clone_from(&world.fixed.borrow());
             let (s, site) = source.in_case(&c.site, case);
             check(

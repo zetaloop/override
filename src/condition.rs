@@ -133,7 +133,7 @@ pub(crate) type Facts = BTreeMap<Key, bool>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Configuration {
     pub facts: Facts,
-    #[cfg(all(feature = "build", feature = "expand"))]
+    #[cfg(feature = "build")]
     pub site: Option<Rc<crate::expand::cargo::Site>>,
 }
 
@@ -141,15 +141,11 @@ pub(crate) struct Configuration {
 pub(crate) struct Case {
     pub configuration: Configuration,
     pub next: RefCell<Option<Key>>,
-    #[cfg(feature = "expand")]
     pub requested: Rc<RefCell<std::collections::BTreeSet<Key>>>,
-    #[cfg(feature = "expand")]
     pub sysroot: std::cell::Cell<bool>,
-    #[cfg(feature = "expand")]
     pub fixed: RefCell<Facts>,
-    #[cfg(feature = "expand")]
     pub impossible: std::cell::Cell<bool>,
-    #[cfg(all(feature = "build", feature = "expand"))]
+    #[cfg(feature = "build")]
     pub sites: std::cell::OnceCell<Vec<Rc<crate::expand::cargo::Site>>>,
 }
 
@@ -171,7 +167,6 @@ impl Case {
             .map(|((_, a), &v)| (a.clone(), v))
             .collect()
     }
-    #[cfg(feature = "expand")]
     pub fn has_cargo_site(&self) -> bool {
         #[cfg(feature = "build")]
         {
@@ -201,21 +196,19 @@ impl Case {
             .collect();
         while let Some(seed) = pending.pop() {
             let case = Rc::new(seed);
-            #[cfg(feature = "expand")]
             let edges = case.requested.borrow().len();
-            #[cfg(feature = "expand")]
             let sysroot = case.sysroot.get();
-            #[cfg(all(feature = "build", feature = "expand"))]
+            #[cfg(feature = "build")]
             let reachable = case.site.as_ref().is_none_or(|site| {
                 for f in &site.target.required_features {
                     case.require("", format!("feature={f:?}"));
                 }
                 case.enabled("", &site.conditions)
             });
-            #[cfg(not(all(feature = "build", feature = "expand")))]
+            #[cfg(not(feature = "build"))]
             let reachable = true;
             let result = reachable.then(|| run(&case));
-            #[cfg(all(feature = "build", feature = "expand"))]
+            #[cfg(feature = "build")]
             if let Some(sites) = case.sites.get()
                 && !sites.is_empty()
             {
@@ -228,7 +221,6 @@ impl Case {
                 }));
                 continue;
             }
-            #[cfg(feature = "expand")]
             if (edges != case.requested.borrow().len() || sysroot != case.sysroot.get())
                 && case.next.borrow().is_none()
             {
@@ -240,7 +232,6 @@ impl Case {
                 });
                 continue;
             }
-            #[cfg(feature = "expand")]
             if case.impossible.get() {
                 continue;
             }
@@ -263,7 +254,7 @@ impl Case {
         Ok(results)
     }
 
-    #[cfg(all(feature = "build", feature = "expand"))]
+    #[cfg(feature = "build")]
     pub fn discover(&self, source: &crate::Source) -> Result<bool> {
         let Some(input) = &source.input else {
             return Ok(true);
@@ -280,7 +271,6 @@ impl Case {
     pub fn enabled(&self, owner: &str, p: &Predicate) -> bool {
         p.eval(&mut |a| {
             let key = self.key(owner, a);
-            #[cfg(feature = "expand")]
             if let Some(&v) = self.fixed.borrow().get(&key) {
                 return Ok(v);
             }
@@ -316,7 +306,7 @@ impl Case {
     }
 
     pub fn platform(&self, owner: &str) -> &'static str {
-        #[cfg(all(feature = "build", feature = "expand"))]
+        #[cfg(feature = "build")]
         if owner.is_empty()
             && self
                 .site
@@ -345,7 +335,6 @@ impl Case {
         };
         (owner.into(), atom.into())
     }
-    #[cfg(feature = "expand")]
     pub fn require(&self, owner: &str, atom: String) {
         let key = self.key(owner, &atom);
         if self.facts.get(&key) == Some(&false) {
@@ -363,9 +352,9 @@ impl Case {
 
 impl Configuration {
     pub fn error(&self, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-        #[cfg(all(feature = "build", feature = "expand"))]
+        #[cfg(feature = "build")]
         let site = self.site.as_ref().map(ToString::to_string);
-        #[cfg(not(all(feature = "build", feature = "expand")))]
+        #[cfg(not(feature = "build"))]
         let site = None;
         let context = site
             .into_iter()

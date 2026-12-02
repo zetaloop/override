@@ -9,23 +9,34 @@ publish = false
 [lib]
 name = "override"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("expand"))'] }
-
 [features]
 default = ["build"]
 build = []
 
 [dependencies]
+base-db = { package = "ra_ap_base_db", version = "=0.0.369" }
 cargo-config2 = "0.1.45"
 cargo_metadata = "0.23.1"
+cfg = { package = "ra_ap_cfg", version = "=0.0.369", features = ["syntax"] }
 flate2 = "1.1.11"
+format = { package = "ra-ap-rustc_parse_format", version = "=0.180.0" }
+hir = { package = "ra_ap_hir", version = "=0.0.369" }
+hir-def = { package = "ra_ap_hir_def", version = "=0.0.369" }
+hir-expand = { package = "ra_ap_hir_expand", version = "=0.0.369" }
+mbe = { package = "ra_ap_mbe", version = "=0.0.369" }
+parser = { package = "ra_ap_parser", version = "=0.0.369" }
 ra_ap_syntax = "=0.0.369"
+salsa = { version = "0.28.7", default-features = false }
 serde_json = "1.0.154"
+span = { package = "ra_ap_span", version = "=0.0.369" }
+syntax-bridge = { package = "ra_ap_syntax-bridge", version = "=0.0.369" }
 tar = { version = "0.4.46", default-features = false }
 toml = { version = "1.2.3", features = ["preserve_order"] }
+triomphe = "0.1.17"
+tt = { package = "ra_ap_tt", version = "=0.0.369" }
 unicode-ident = "1.0.27"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 
-[target."cfg(any())".dependencies]
-ra_ap_hir = "=0.0.369"
+[build-dependencies]
+ra_ap_syntax = "=0.0.369"
+toml = "1.2.3"

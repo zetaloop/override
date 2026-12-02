@@ -107,7 +107,6 @@ impl Argument {
         }
     }
 
-    #[cfg(feature = "expand")]
     pub(super) fn parameter(&self, defs: &[Location]) -> Option<Location> {
         let parts = self.parts(defs);
         let [Part::Path(_, _, b)] = parts.as_slice() else {
@@ -117,7 +116,6 @@ impl Argument {
             .then(|| b.declaration.clone())
     }
 
-    #[cfg(feature = "expand")]
     pub(super) fn same(&self, defs: &[Location], other: &Self) -> bool {
         fn literal(part: &Part) -> Option<SyntaxToken> {
             match part {

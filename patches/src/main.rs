@@ -4,14 +4,13 @@ use r#override::{Manifest, Package, Result, Sources, root};
 use toml::Value;
 
 mod data;
-mod stdlib;
 
 fn main() -> Result<()> {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/out");
     let patches = Package::load(env!("CARGO_MANIFEST_PATH"))?;
     let version = env!("CARGO_PKG_VERSION");
     let syntax = patches.dependency("ra_ap_syntax")?;
-    let hir = patches.dependency("ra_ap_hir")?;
+    let hir = patches.dependency("hir")?;
     let ide = hir.dependency("hir-ide")?;
     let ty = ide.dependency("hir-ty")?;
     let defs = ty.dependency("hir-def")?;
@@ -44,10 +43,30 @@ fn main() -> Result<()> {
             embed_unicode(&mut sources, &patches)?;
         }
         if name == "override-mbe" {
-            stdlib::embed(&mut sources)?;
+            mount(
+                &mut sources,
+                "stdlib",
+                include_str!(concat!(env!("OUT_DIR"), "/stdlib.rs")),
+            )?;
         }
         if name == "override-hir" {
-            stdlib::interfaces(&mut sources)?;
+            let out = sources.path("src/sysroot")?;
+            for &(_, _, files) in r#override::sysroot::CRATES {
+                for &(path, text) in files {
+                    let file = out.join(path);
+                    fs::create_dir_all(file.parent().ok_or("missing interface directory")?)?;
+                    fs::write(file, text)?;
+                }
+            }
+            fs::write(
+                sources.path("COPYRIGHT-library.html")?,
+                include_bytes!(concat!(env!("OUT_DIR"), "/COPYRIGHT-library.html")),
+            )?;
+            mount(
+                &mut sources,
+                "sysroot",
+                include_str!(concat!(env!("OUT_DIR"), "/sysroot.rs")),
+            )?;
         }
         sources.manifest(|manifest| {
             let dependencies = table(manifest, "dependencies")?;
@@ -87,6 +106,16 @@ fn main() -> Result<()> {
     };
     fs::write(out.join("Cargo.toml"), toml::to_string(&workspace)?)?;
     Ok(())
+}
+
+fn mount(sources: &mut Sources, name: &str, text: &str) -> Result<()> {
+    let file = format!("{name}.rs");
+    fs::write(sources.path("src")?.join(&file), text)?;
+    sources.edit("src/lib.rs", |source| {
+        source
+            .select(root())?
+            .mount_module(&format!("pub mod {name}"), file)
+    })
 }
 
 fn embed_unicode(sources: &mut Sources, patches: &Package) -> Result<()> {

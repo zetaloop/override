@@ -10,7 +10,6 @@ use crate::{
     Result, Selected, Source, expand::Macros, fragment, resolve, source::Location, symbol,
 };
 
-#[cfg(feature = "expand")]
 mod capture;
 mod conditional;
 mod imports;
@@ -18,7 +17,6 @@ mod library;
 mod lifetime;
 pub(crate) use library::module_scope;
 
-#[cfg(feature = "expand")]
 mod invocation;
 pub(crate) use imports::{Imports, Reference};
 
@@ -162,7 +160,6 @@ impl Jump {
                     .to_string(),
             )
         };
-        #[cfg(feature = "expand")]
         if self.target.file_root() == &source.root
             && source
                 .world
@@ -193,8 +190,6 @@ impl Jump {
         {
             return Ok(Some(ty));
         }
-        #[cfg(not(feature = "expand"))]
-        let _ = macros;
         parameter.or_else(written).map(Some).ok_or_else(|| {
             format!(
                 "{} value needs a type in its destination or expression at {:?}",
@@ -574,7 +569,6 @@ fn exposes<'a>(
 
 #[derive(Default)]
 pub(crate) struct Analysis {
-    #[cfg(feature = "expand")]
     macros: Macros,
     jumps: Vec<Jump>,
     exits: Vec<Exit>,
@@ -585,7 +579,6 @@ pub(crate) struct Analysis {
     bindings: Vec<(String, ast::Pat)>,
     facts: std::collections::BTreeMap<String, bool>,
     world: Option<std::rc::Rc<crate::condition::Case>>,
-    #[cfg(feature = "expand")]
     names: Option<HashSet<String>>,
     direct: bool,
 }
@@ -643,13 +636,13 @@ impl Analysis {
                 ..Self::default()
             });
         }
-        #[cfg(all(feature = "build", feature = "expand"))]
+        #[cfg(feature = "build")]
         let discovering = || {
             source.world.as_ref().is_some_and(|w| {
                 !w.has_cargo_site() && w.sites.get().is_some_and(|s| !s.is_empty())
             })
         };
-        #[cfg(all(feature = "build", feature = "expand"))]
+        #[cfg(feature = "build")]
         if discovering() {
             return Ok(Self::default());
         }
@@ -682,7 +675,7 @@ impl Analysis {
             }
         }
         let imports = Imports::new(source, &scope, signature, &mut macros)?;
-        #[cfg(all(feature = "build", feature = "expand"))]
+        #[cfg(feature = "build")]
         if discovering() {
             return Ok(Self::default());
         }
@@ -775,7 +768,6 @@ impl Analysis {
         }
         let mut changes = Vec::new();
         let retained = imports.partition(region, &mut changes, &definitions)?;
-        #[cfg(feature = "expand")]
         let (macros, names) = {
             let names = region
                 .first()
@@ -788,7 +780,6 @@ impl Analysis {
         Ok(Self {
             facts,
             world: source.world.clone(),
-            #[cfg(feature = "expand")]
             macros,
             jumps,
             exits,
@@ -797,7 +788,6 @@ impl Analysis {
             retained,
             imports: changes,
             bindings,
-            #[cfg(feature = "expand")]
             names,
             direct: false,
         })
@@ -1235,7 +1225,6 @@ impl Names {
                 for root in source.roots() {
                     self.collect(&root.node);
                 }
-                #[cfg(feature = "expand")]
                 pending.extend(source.dependencies.iter().map(|(_, dep)| dep.as_ref()));
             }
         }

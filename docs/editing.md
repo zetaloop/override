@@ -312,7 +312,7 @@ source
 
 The helper signature describes the normal return. If an exit can borrow either of two inputs, their parameters can share a lifetime, or the signature can name a result lifetime with bounds such as `where 'a: 'r, 'b: 'r`.
 
-Enable the `expand` Cargo feature when extracted code exits or binds variables through macros. Standard library macros are built in, [prepared sources](patches.md#editing-across-files) resolve macros across Cargo dependencies, and standalone `Source` instances can register macro crates with `source.add_dependency("telemetry", library)?`.
+Standard library macros are built in, [prepared sources](patches.md#editing-across-files) resolve macros across Cargo dependencies, and standalone `Source` instances can register macro crates with `source.add_dependency("telemetry", library)?`.
 
 `add_dependency` also accepts Rust source text in the caller's edition, for example `source.add_dependency("wire", "pub struct Id(pub u32);")?`. Pass a parsed `Source` for another edition.
 
@@ -351,6 +351,6 @@ The call site binds the returned values as `let (name, mut count) = parse_name(r
 [examples/edit.rs](../examples/edit.rs) adds a `Repeat` command to a dispatcher by extracting `Print`'s output logic into `write_line`:
 
 ```sh
-cargo run --example edit --features expand | rustc --edition 2024 --crate-name dispatcher -
+cargo run --example edit | rustc --edition 2024 --crate-name dispatcher -
 ./dispatcher Hello 2
 ```

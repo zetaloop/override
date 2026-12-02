@@ -9,9 +9,7 @@ use crate::{Boundary, Result, Selector, flow, fragment, resolve::method::Target,
 
 #[derive(Clone)]
 pub struct Source {
-    #[cfg(feature = "expand")]
     pub(crate) session: crate::expand::Session,
-    #[cfg(feature = "expand")]
     pub(crate) dependencies: Vec<(String, std::rc::Rc<Source>)>,
     #[cfg(feature = "build")]
     pub(crate) input: Option<crate::sources::Input>,
@@ -26,9 +24,7 @@ pub struct Source {
 impl Source {
     pub fn parse(text: &str, edition: Edition) -> Result<Self> {
         Ok(Self {
-            #[cfg(feature = "expand")]
             session: Default::default(),
-            #[cfg(feature = "expand")]
             dependencies: Vec::new(),
             #[cfg(feature = "build")]
             input: None,
@@ -54,7 +50,7 @@ impl Source {
         let mut location = location.clone();
         source.world = Some(case.clone());
         location.world = Some(case.clone());
-        #[cfg(all(feature = "build", feature = "expand"))]
+        #[cfg(feature = "build")]
         if let Some(site) = &case.site {
             source.module.clone_from(&site.module);
             location.module.clone_from(&site.module);
@@ -78,7 +74,6 @@ impl Source {
             .push((module.to_owned(), source.root.clone(), source.edition));
     }
 
-    #[cfg(feature = "expand")]
     pub fn add_dependency(&mut self, alias: &str, source: impl crate::Dependency) -> Result<()> {
         let name = fragment::name(alias, self.edition)?;
         self.dependencies

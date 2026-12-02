@@ -120,14 +120,14 @@ pub(crate) struct Unit {
 pub(crate) struct CallGraph {
     inventory: Vec<Inventory>,
     world: std::rc::Rc<Case>,
-    pub(in crate::expand) scope: Scope,
+    pub(in super::super) scope: Scope,
     crates: Vec<base_db::Crate>,
     caller: base_db::EditionedFileId,
     modules: std::collections::HashMap<FileId, String>,
 }
 
 impl CallGraph {
-    pub(in crate::expand) fn is_shared(&self) -> bool {
+    pub(in super::super) fn is_shared(&self) -> bool {
         self.scope.db.is_shared()
     }
 
@@ -149,7 +149,7 @@ impl CallGraph {
         }
     }
 
-    pub(in crate::expand) fn binding_names(
+    pub(in super::super) fn binding_names(
         &self,
         at: &Location,
         names: &mut std::collections::HashSet<String>,
@@ -169,7 +169,7 @@ impl CallGraph {
         let f = site.ancestors().into_iter().find_map(ast::Fn::cast)?;
         let base = units.len();
         let libraries = if source.world.as_ref().is_none_or(|c| c.sysroot.get()) {
-            hir::sysroot::CRATES
+            crate::sysroot::CRATES
         } else {
             &[]
         };
@@ -193,7 +193,7 @@ impl CallGraph {
                 }
             }
             units[base + i].deps.extend(
-                hir::sysroot::CRATES[..i]
+                crate::sysroot::CRATES[..i]
                     .iter()
                     .enumerate()
                     .map(|(j, &(n, _, _))| (n.into(), base + j)),
@@ -239,7 +239,7 @@ impl CallGraph {
             let mut state = active.0.borrow_mut();
             for (idx, unit) in units.iter().enumerate() {
                 let edition = unit.edition;
-                let library = idx.checked_sub(base).map(|i| hir::sysroot::CRATES[i].2);
+                let library = idx.checked_sub(base).map(|i| crate::sysroot::CRATES[i].2);
                 let sysroot = library.is_some();
                 let durability = if sysroot {
                     Durability::HIGH
@@ -826,7 +826,9 @@ impl Observer<'_> {
                 .borrow_mut()
                 .insert((inv.owner.clone(), ext.to_owned()));
         } else if !inv.edges.iter().any(|(alias, _)| alias == ext)
-            && hir::sysroot::CRATES.iter().any(|(name, _, _)| *name == ext)
+            && crate::sysroot::CRATES
+                .iter()
+                .any(|(name, _, _)| *name == ext)
         {
             self.graph.world.sysroot.set(true);
         }

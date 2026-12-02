@@ -217,7 +217,6 @@ impl Contract {
             for u in &common.uses {
                 common.names.collect(&fragment::file(u, source.edition)?);
             }
-            #[cfg(feature = "expand")]
             for a in cases {
                 if let Some(names) = &a.names {
                     common.names.0.extend(names.iter().cloned());
@@ -243,8 +242,6 @@ impl Contract {
                 }
             }
         }
-        #[cfg(not(feature = "expand"))]
-        let _ = location;
         Ok(common)
     }
 
@@ -289,14 +286,8 @@ impl Contract {
                 }
             }
         }
-        #[cfg(feature = "expand")]
         let mut writes =
             super::invocation::calls(source, signature, self, cases, &encoded, &mut direct)?;
-        #[cfg(not(feature = "expand"))]
-        let mut writes = {
-            let _ = (source, signature);
-            Vec::new()
-        };
         writes.extend(direct.into_iter().map(|e| (e.token.text_range(), e.text())));
         Ok(writes)
     }

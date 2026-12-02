@@ -1,7 +1,7 @@
 pub(crate) mod condition;
-#[cfg(feature = "expand")]
 mod dependency;
 mod edit;
+pub(crate) mod expand;
 pub(crate) mod flow;
 pub(crate) mod fragment;
 pub(crate) mod region;
@@ -19,7 +19,6 @@ pub(crate) mod sources;
 pub use cargo_config2::Config;
 #[cfg(feature = "build")]
 pub use cargo_metadata::{DependencyKind, Target, TargetKind};
-#[cfg(feature = "expand")]
 pub use dependency::Dependency;
 #[cfg(feature = "build")]
 pub use package::Package;

@@ -622,7 +622,6 @@ impl ScopedType {
         cur
     }
 
-    #[cfg(feature = "expand")]
     pub fn to_ast(&self, defs: &[Location], target: &Location) -> Option<ast::Type> {
         self.write_type(defs, target, "::core")
     }
@@ -992,7 +991,6 @@ pub(crate) fn retarget_type(
     ScopedType::new(&origin, ty).write_type(&defs, target, library)
 }
 
-#[cfg(feature = "expand")]
 pub(crate) fn inferred_type(
     text: &str,
     expr: &ast::Expr,
@@ -1858,10 +1856,8 @@ fn nominal_types(source: &Source, usage: &Location, text: &str) -> Vec<Location>
     result
 }
 
-#[cfg(feature = "expand")]
 pub(crate) type GlobExclusion<'a> = &'a dyn Fn(&Location, &str, Namespace, &[ast::UseTree]) -> bool;
 
-#[cfg(feature = "expand")]
 fn builtin_path(
     defs: &[Location],
     site: &Location,
@@ -1904,7 +1900,6 @@ fn builtin_path(
     Some(path.trim_start_matches("::").replace("r#", ""))
 }
 
-#[cfg(feature = "expand")]
 fn primitive_path(
     defs: &[Location],
     site: &Location,
@@ -1930,7 +1925,6 @@ fn primitive_path(
         })
 }
 
-#[cfg(feature = "expand")]
 fn direct_marker(
     defs: &[Location],
     site: &Location,
@@ -1956,7 +1950,6 @@ fn direct_marker(
     }
 }
 
-#[cfg(feature = "expand")]
 fn implies_copy_bound(
     defs: &[Location],
     site: &Location,
@@ -2001,7 +1994,6 @@ fn implies_copy_bound(
     })
 }
 
-#[cfg(feature = "expand")]
 fn type_param_is_copy(
     defs: &[Location],
     site: &Location,
@@ -2065,7 +2057,6 @@ fn type_param_is_copy(
     false
 }
 
-#[cfg(feature = "expand")]
 fn same_resolved_type(
     defs: &[Location],
     left: &ScopedType,
@@ -2169,7 +2160,6 @@ fn same_resolved_type(
     }
 }
 
-#[cfg(feature = "expand")]
 fn active_at(site: &Location, loc: &Location) -> bool {
     let default_case;
     let case = match &site.world {
@@ -2184,7 +2174,6 @@ fn active_at(site: &Location, loc: &Location) -> bool {
         .all(|anc| case.active(&loc.krate, anc))
 }
 
-#[cfg(feature = "expand")]
 fn has_derive_copy(
     defs: &[Location],
     site: &Location,
@@ -2226,10 +2215,8 @@ fn has_derive_copy(
     })
 }
 
-#[cfg(feature = "expand")]
 type CopyMemo = std::collections::HashMap<(SyntaxNode, usize), (Bindings, bool)>;
 
-#[cfg(feature = "expand")]
 fn explicit_copy_impl(
     defs: &[Location],
     use_site: &Location,
@@ -2436,7 +2423,6 @@ fn explicit_copy_impl(
     false
 }
 
-#[cfg(feature = "expand")]
 pub(crate) fn copy_type(
     defs: &[Location],
     input: &ScopedType,
@@ -2450,7 +2436,6 @@ pub(crate) fn copy_type(
     )
 }
 
-#[cfg(feature = "expand")]
 fn copy_type_memo(
     defs: &[Location],
     input: &ScopedType,
@@ -2542,7 +2527,6 @@ fn copy_type_memo(
     result
 }
 
-#[cfg(feature = "expand")]
 pub(crate) fn lifetime_free_type(
     defs: &[Location],
     input: &ScopedType,

@@ -7,24 +7,34 @@ use std::{
     process::Command,
 };
 
-use r#override::{Manifest, Result, Sources, root};
 use ra_ap_syntax::{
     AstNode, Edition, SourceFile, SyntaxKind, SyntaxNode, TextRange, WalkEvent, ast,
     ast::{AstToken, HasAttrs, HasModuleItem},
 };
 
-fn sysroot() -> Result<PathBuf> {
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn main() -> Result<()> {
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let sysroot = Command::new(&rustc).args(["--print", "sysroot"]).output()?;
     if !sysroot.status.success() {
         return Err(String::from_utf8(sysroot.stderr)?.into());
     }
-    Ok(str::from_utf8(&sysroot.stdout)?.trim().into())
+    let sysroot = Path::new(str::from_utf8(&sysroot.stdout)?.trim());
+    let library = fs::canonicalize(sysroot.join("lib/rustlib/src/rust/library"))?;
+    let copyright = sysroot.join("share/doc/rust/COPYRIGHT-library.html");
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
+    println!("cargo::rerun-if-changed={}", library.display());
+    println!("cargo::rerun-if-changed={}", copyright.display());
+    macros(&library, &out)?;
+    interfaces(&library, &out)?;
+    fs::copy(copyright, out.join("COPYRIGHT-library.html"))?;
+    Ok(())
 }
 
 fn edition(directory: &Path) -> Result<Edition> {
     let manifest = directory.join("Cargo.toml");
-    let manifest: Manifest = toml::from_str(
+    let manifest: toml::Table = toml::from_str(
         &fs::read_to_string(&manifest)
             .map_err(|error| format!("{}: {error}", manifest.display()))?,
     )?;
@@ -34,8 +44,7 @@ fn edition(directory: &Path) -> Result<Edition> {
         .parse()?)
 }
 
-pub fn embed(sources: &mut Sources) -> Result<()> {
-    let library = sysroot()?.join("lib/rustlib/src/rust/library");
+fn macros(library: &Path, out: &Path) -> Result<()> {
     let mut output = String::from("pub const SOURCES: &[(&str, span::Edition, &str)] = &[\n");
     for (krate, files) in [
         ("core", &["lib.rs", "macros/mod.rs", "panic.rs"][..]),
@@ -72,20 +81,13 @@ pub fn embed(sources: &mut Sources) -> Result<()> {
         }
     }
     output.push_str("];\n");
-    fs::write(sources.path("src/stdlib.rs")?, output)?;
-    sources.edit("src/lib.rs", |source| {
-        source
-            .select(root())?
-            .mount_module("pub mod stdlib", "stdlib.rs")
-    })
+    Ok(fs::write(out.join("stdlib.rs"), output)?)
 }
 
-pub fn interfaces(sources: &mut Sources) -> Result<()> {
-    let sysroot = sysroot()?;
-    let library = fs::canonicalize(sysroot.join("lib/rustlib/src/rust/library"))?;
-    let out = sources.path("src/sysroot")?;
-    let mut catalog =
-        String::from("pub const CRATES: &[(&str, crate::Edition, &[(&str, &str)])] = &[\n");
+fn interfaces(library: &Path, out: &Path) -> Result<()> {
+    let mut catalog = String::from(
+        "type Files<'a> = &'a [(&'a str, &'a str)];\npub const CRATES: &[(&str, crate::Edition, Files<'_>)] = &[\n",
+    );
     for name in ["core", "alloc", "std"] {
         let directory = library.join(name);
         let edition = edition(&directory)?;
@@ -115,15 +117,15 @@ pub fn interfaces(sources: &mut Sources) -> Result<()> {
                         && let Some(value) = ast::String::cast(literal.token())
                         && let Ok(value) = value.value()
                         && let Ok(target) = fs::canonicalize(path.with_file_name(value.as_ref()))
-                        && target.starts_with(&library)
+                        && target.starts_with(library)
                         && !target.starts_with(&directory)
                         && let Some(parent) = target.parent()
                     {
                         directories.insert(parent.to_owned());
                     }
                 }
-                let relative = path.strip_prefix(&library)?;
-                let target = out.join(relative);
+                let relative = path.strip_prefix(library)?;
+                let target = out.join("sysroot").join(relative);
                 fs::create_dir_all(target.parent().ok_or("missing interface directory")?)?;
                 fs::write(target, interface(root))?;
                 paths.insert(relative.to_string_lossy().replace('\\', "/"));
@@ -138,16 +140,7 @@ pub fn interfaces(sources: &mut Sources) -> Result<()> {
         catalog.push_str("    ]),\n");
     }
     catalog.push_str("];\n");
-    fs::write(sources.path("src/sysroot.rs")?, catalog)?;
-    fs::copy(
-        sysroot.join("share/doc/rust/COPYRIGHT-library.html"),
-        sources.path("COPYRIGHT-library.html")?,
-    )?;
-    sources.edit("src/lib.rs", |source| {
-        source
-            .select(root())?
-            .mount_module("pub mod sysroot", "sysroot.rs")
-    })
+    Ok(fs::write(out.join("sysroot.rs"), catalog)?)
 }
 
 fn interface(root: SyntaxNode) -> String {

@@ -249,7 +249,7 @@ impl Macros {
         std::thread_local! {
             static STDLIB: std::cell::LazyCell<Vec<Location>> = std::cell::LazyCell::new(|| {
                 let mut defs = Vec::new();
-                for &(module, edition, text) in mbe::stdlib::SOURCES {
+                for &(module, edition, text) in crate::stdlib::SOURCES {
                     let node = fragment::file(text, edition).expect("valid embedded stdlib source");
                     let mut root = Location::root(node, edition);
                     let (krate, path) = module.split_once("::").unwrap_or((module, ""));

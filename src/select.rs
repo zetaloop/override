@@ -244,7 +244,7 @@ impl Selector {
             let mut found = Vec::<Location>::new();
             for scope in scopes {
                 for (facts, locations) in crate::condition::Case::each(&scope.conditions, |case| {
-                    #[cfg(all(feature = "build", feature = "expand"))]
+                    #[cfg(feature = "build")]
                     if !case.discover(source)? {
                         return Ok(Vec::new());
                     }

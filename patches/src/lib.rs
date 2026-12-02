@@ -1,6 +1,11 @@
 #[path = "../../src/editor.rs"]
 mod editor;
-#[path = "../../src/flow/opaque.rs"]
-mod expand;
 
 pub use editor::*;
+
+mod stdlib {
+    include!(concat!(env!("OUT_DIR"), "/stdlib.rs"));
+}
+pub mod sysroot {
+    include!(concat!(env!("OUT_DIR"), "/sysroot.rs"));
+}
