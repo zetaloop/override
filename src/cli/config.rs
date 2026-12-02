@@ -6,11 +6,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use r#override::Result;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
 
-use super::provider::{Fragment, Provider};
+use super::{
+    Result,
+    provider::{Fragment, Provider},
+};
 
 const INCLUDE: &str = "override.toml";
 

@@ -3,8 +3,9 @@ mod provider;
 
 use std::{env, ffi::OsString, process};
 
-use r#override::Result;
 use provider::Provider;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
 Usage: override enable <provider>

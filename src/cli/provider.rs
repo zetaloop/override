@@ -7,12 +7,14 @@ use std::{
 };
 
 use cargo_metadata::{MetadataCommand, semver::Version};
-use r#override::{Manifest, Package, Result};
 use ra_ap_syntax::{
     Edition::Edition2024,
     utils::{is_identifier, is_raw_identifier},
 };
 use serde::{Deserialize, Serialize};
+use toml::Table as Manifest;
+
+use super::Result;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,10 +130,23 @@ impl Provider {
                 };
                 fs::write(directory.path().join("lib.rs"), "")?;
                 fs::write(&manifest, toml::to_string(&query)?)?;
-                Package::load(manifest)?
-                    .dependency("implementation")?
-                    .data()
-                    .clone()
+                let metadata = MetadataCommand::new()
+                    .current_dir(directory.path())
+                    .manifest_path(manifest)
+                    .exec()?;
+                let implementation = metadata
+                    .resolve
+                    .as_ref()
+                    .and_then(|r| {
+                        r.nodes
+                            .iter()
+                            .find(|n| Some(&n.id) == r.root.as_ref())?
+                            .deps
+                            .iter()
+                            .find(|d| d.name == "implementation")
+                    })
+                    .ok_or("Cargo did not resolve the replacement provider")?;
+                metadata[&implementation.pkg].clone()
             }
         };
         if !package.targets.iter().any(|target| {
