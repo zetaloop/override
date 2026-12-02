@@ -75,13 +75,10 @@ impl Source {
     }
 
     #[cfg(feature = "expand")]
-    pub fn add_dependency(
-        &mut self,
-        alias: &str,
-        source: impl Into<std::rc::Rc<Self>>,
-    ) -> Result<()> {
+    pub fn add_dependency(&mut self, alias: &str, source: impl crate::Dependency) -> Result<()> {
         let name = fragment::name(alias, self.edition)?;
-        self.dependencies.push((name.to_string(), source.into()));
+        self.dependencies
+            .push((name.to_string(), source.into_source(self.edition)?));
         Ok(())
     }
 

@@ -312,6 +312,8 @@ source
 
 Enable the `expand` Cargo feature when extracted code exits or binds variables through macros. Standard library macros are built in, [prepared sources](patches.md#editing-across-files) resolve macros across Cargo dependencies, and standalone `Source` instances can register macro crates with `source.add_dependency("telemetry", library)?`.
 
+`add_dependency` also accepts Rust source text in the caller's edition, for example `source.add_dependency("wire", "pub struct Id(pub u32);")?`. Pass a parsed `Source` for another edition.
+
 ### Returning local bindings
 
 `outputs` returns variables declared inside the extracted region that are still used afterward:
