@@ -311,6 +311,26 @@ impl CallGraph {
         }
     }
 
+    pub(crate) fn receiver(&self, at: &Location) -> Option<String> {
+        let db: &Db = &self.scope.db;
+        self.observe_method(at);
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(self.scope.file);
+            let call = super::in_source::<ast::MethodCallExpr>(
+                &sema,
+                &tree,
+                self.scope.positions.model(at.range()),
+            )?;
+            let expr = call.receiver()?;
+            let ty = sema.type_of_expr(&expr)?.original.strip_references();
+            if ty.contains_unknown() {
+                return None;
+            }
+            super::render::ty(db, sema.scope(expr.syntax())?.module().into(), &ty)
+        })
+    }
+
     pub(crate) fn definition(
         &self,
         sema: &hir::Semantics<'_, Db>,

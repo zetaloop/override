@@ -98,13 +98,9 @@ pub(crate) fn qualifier(
             None => format!("<{owner}>"),
         });
     }
-    let receiver = call.receiver().ok_or("call has no receiver")?;
-    let mut ty = super::value_type(source, at, at, &receiver, "::core")
+    let owner = crate::expand::CallGraph::for_source(source, at)?
+        .and_then(|g| g.receiver(at))
         .ok_or("receiver type is unavailable; bind the method to its owning type")?;
-    while let ast::Type::RefType(r) = &ty {
-        ty = r.ty().ok_or("missing receiver type")?;
-    }
-    let owner = super::type_text(source, at, ty.syntax(), &[]);
     if let Some(t) = decl.ancestors().into_iter().find_map(ast::Trait::cast) {
         if t.syntax()
             .children()

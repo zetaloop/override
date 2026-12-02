@@ -125,8 +125,9 @@ impl Jump {
         } else {
             resolve::expected_type(&self.target)
         };
-        if let Some(ty) = declared
-            .and_then(|ty| resolve::retarget_type(source, &self.target, destination, ty, library))
+        if returning
+            && self.target.same(destination)
+            && let Some(ty) = &declared
         {
             return Ok(Some(ty.to_string()));
         }
@@ -143,27 +144,7 @@ impl Jump {
             .next()
             .flatten()
             .filter(|ty| parameters.all(|p| p.as_ref() == Some(ty)));
-        let (jump, expression) = &values[0];
-        let defs = resolve::declarations(source)
-            .into_iter()
-            .map(|(_, at)| at)
-            .collect::<Vec<_>>();
-        let spelling = expression
-            .as_ref()
-            .and_then(|expr| resolve::scoped_value_type(source, &defs, &jump.location, expr));
-        let written = || {
-            Some(
-                spelling
-                    .as_ref()?
-                    .write_type(&defs, destination, library)?
-                    .to_string(),
-            )
-        };
         if self.target.file_root() == &source.root
-            && source
-                .world
-                .as_ref()
-                .is_none_or(|w| w.sysroot.replace(true))
             && macros.load_scope(source, destination)?
             && let Some(ty) = macros.graph().and_then(|g| {
                 for (j, value) in &values {
@@ -171,32 +152,29 @@ impl Jump {
                         g.observe_paths(&j.location, expr.syntax());
                     }
                 }
-                let s = macros.scope()?;
-                s.exit_type(
+                if let Some(ty) = &declared {
+                    g.observe_paths(&self.target, ty.syntax());
+                }
+                g.scope().exit_type(
                     &self.target,
                     values.iter().map(|(j, e)| {
                         (j.view == 0).then_some(())?;
                         Some(j.location.at(e.as_ref()?.syntax().clone()).range())
                     }),
                     parameter.as_deref(),
-                    spelling.as_ref().map(|s| &s.ty),
-                    written,
+                    declared.as_ref(),
+                    library,
                 )
-            })
-            && let Some(ty) = values.iter().find_map(|(j, e)| {
-                resolve::inferred_type(&ty, e.as_ref()?, &j.location, destination, &defs, library)
             })
         {
             return Ok(Some(ty));
         }
-        parameter.or_else(written).map(Some).ok_or_else(|| {
-            format!(
-                "{} value needs a type in its destination or expression at {:?}",
-                if returning { "return" } else { "break" },
-                self.location.range()
-            )
-            .into()
-        })
+        Err(format!(
+            "{} value needs a type in its destination or expression at {:?}",
+            if returning { "return" } else { "break" },
+            self.location.range()
+        )
+        .into())
     }
 }
 
@@ -501,9 +479,7 @@ impl Container {
             if let Some(ty) = &ty {
                 graph.observe_paths(location, ty.syntax());
             }
-            if let Some(container) = graph.scope().container(location, ty.as_ref(), root, |arg| {
-                resolve::retarget_type(source, location, location, arg, root).map(|t| t.to_string())
-            }) {
+            if let Some(container) = graph.scope().container(location, ty.as_ref(), root) {
                 return Ok(container);
             }
         }

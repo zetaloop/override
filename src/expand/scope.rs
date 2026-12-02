@@ -201,6 +201,41 @@ fn target_type<'db>(
     }
 }
 
+fn declared_type(sema: &hir::Semantics<'_, Db>, expr: &ast::Expr) -> Option<ast::Type> {
+    let db = sema.db;
+    match expr {
+        ast::Expr::PathExpr(p) => {
+            let hir::PathResolution::Local(l) = sema.resolve_path(&p.path()?)? else {
+                return None;
+            };
+            let parent = l.primary_source(db).as_ident_pat()?.syntax().parent()?;
+            if let Some(p) = ast::Param::cast(parent.clone()) {
+                p.ty()
+            } else {
+                let local = ast::LetStmt::cast(parent)?;
+                local
+                    .ty()
+                    .or_else(|| declared_type(sema, &local.initializer()?))
+            }
+        }
+        ast::Expr::ParenExpr(p) => declared_type(sema, &p.expr()?),
+        ast::Expr::FieldExpr(f) => sema
+            .source(sema.resolve_field(f)?.left()?)?
+            .value
+            .syntax()
+            .children()
+            .find_map(ast::Type::cast),
+        ast::Expr::CallExpr(c) => sema
+            .resolve_expr_as_callable(&c.expr()?)?
+            .as_function()
+            .and_then(|f| sema.source(f)?.value.ret_type()?.ty()),
+        ast::Expr::MethodCallExpr(c) => sema
+            .resolve_method_call(c)
+            .and_then(|f| sema.source(f)?.value.ret_type()?.ty()),
+        _ => None,
+    }
+}
+
 impl Scope {
     pub fn new(source: &Source, owner: &Location) -> EditResult<Option<Self>> {
         Ok(CallGraph::for_source(source, owner)?.map(|g| g.scope))
@@ -415,50 +450,81 @@ impl Scope {
         })
     }
 
+    fn destination<'db>(&self, sema: &hir::Semantics<'db, Db>) -> Option<hir::SemanticsScope<'db>> {
+        let DefWithBodyId::FunctionId(f) = self.owner? else {
+            return None;
+        };
+        sema.scope(sema.source(hir::Function::from(f))?.value.syntax())
+    }
+
     pub fn exit_type(
         &self,
         target: &Location,
         operands: impl Iterator<Item = Option<TextRange>>,
         parameter: Option<&str>,
-        spelling: Option<&ast::Type>,
-        written: impl FnOnce() -> Option<String>,
+        declared: Option<&ast::Type>,
+        library: &str,
     ) -> Option<String> {
         use hir_def::HasModule;
         let db: &Db = &self.db;
-        hir::attach_db(db, || {
+        let result = hir::attach_db(db, || {
             let sema = hir::Semantics::new(db);
             let root = sema.parse_or_expand(self.file);
+            let owner = self.owner?;
+            let module = owner.module(db);
             let mut ty = target_type(&sema, &root, self.positions.model(target.range()))?;
-            let operands = operands
-                .map(|r| {
-                    let expr = at_range(&root, self.positions.model(r?))?;
-                    Some(sema.type_of_expr(&expr)?.original)
-                })
-                .collect::<Option<Vec<_>>>();
-            if let Some((first, rest)) = operands.as_deref().and_then(|ops| ops.split_first())
-                && rest.iter().all(|v| v == first)
-                && (first == &ty
+            let values = operands
+                .map(|r| in_source::<ast::Expr>(&sema, &root, self.positions.model(r?)))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+            // Unsizing and other coercions depend on language items from core.
+            if ty.as_builtin().is_none()
+                && self.case.as_ref().is_some_and(|c| !c.sysroot.replace(true))
+            {
+                return None;
+            }
+            let scope = self.destination(&sema)?;
+            if let Some(t) = declared.and_then(|t| {
+                at_range::<ast::Type>(&root, self.positions.model(t.syntax().text_range()))
+            }) && sema.resolve_type(&t).as_ref() == Some(&ty)
+                && let Some(text) = render::spelling(&sema, &scope, &t)
+            {
+                return Some(text);
+            }
+            let mut types = values
+                .iter()
+                .map(|e| sema.type_of_expr(e).map(|t| t.original));
+            if let Some(first) = types.next().flatten()
+                && types.all(|other| other.as_ref() == Some(&first))
+                && (first == ty
                     || first
                         .as_reference()
                         .zip(ty.as_reference())
                         .is_some_and(|(a, b)| a == b))
             {
-                if let Some(parameter) = parameter {
-                    return Some(parameter.to_owned());
+                if let Some(text) = parameter {
+                    return Some(text.into());
                 }
-                ty = first.clone();
+                ty = first;
             }
-            if let Some(original) = spelling
-                && original.syntax().ancestors().last().as_ref() == Some(target.file_root())
-                && let Some(declared) =
-                    at_range(&root, self.positions.model(original.syntax().text_range()))
-                && sema.resolve_type(&declared).as_ref() == Some(&ty)
-                && let Some(text) = written()
+            let mut spellings = values.iter().map(|e| {
+                let t = declared_type(&sema, e)?;
+                (sema.resolve_type(&t)? == ty).then(|| render::spelling(&sema, &scope, &t))?
+            });
+            if let Some(text) = spellings.next().flatten()
+                && spellings.all(|s| s.as_ref() == Some(&text))
             {
                 return Some(text);
             }
-            render::ty(db, self.owner?.module(db), &ty)
-        })
+            let text = render::ty(db, module, &ty)?;
+            render::inferred(&sema, &scope, &text, &values, library)
+        });
+        if result.is_none()
+            && let Some(c) = &self.case
+        {
+            c.sysroot.set(true);
+        }
+        result
     }
 
     pub(crate) fn container(
@@ -466,7 +532,6 @@ impl Scope {
         target: &Location,
         declared: Option<&ast::Type>,
         library: &str,
-        write_arg: impl Fn(ast::Type) -> Option<String>,
     ) -> Option<crate::flow::Container> {
         use crate::flow::Container;
         use ast::HasGenericArgs;
@@ -497,7 +562,11 @@ impl Scope {
                     && matches!(sema.resolve_path(&actual_path),Some(hir::PathResolution::Def(hir::ModuleDef::Adt(hir::Adt::Enum(e)))) if e==actual)
                     && let Some(arg) = path.segment()?.generic_arg_list()?.generic_args().nth(i)
                     && let ast::GenericArg::TypeArg(arg) = arg
-                    && let Some(text) = arg.ty().and_then(&write_arg)
+                    && let Some(t) = at_range::<ast::Type>(
+                        &syntax,
+                        self.positions.model(arg.ty()?.syntax().text_range()),
+                    )
+                    && let Some(text) = render::spelling(&sema, &self.destination(&sema)?, &t)
                 {
                     return Some(text);
                 }
