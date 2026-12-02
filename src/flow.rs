@@ -169,7 +169,7 @@ impl Jump {
             && let Some(ty) = macros.graph().and_then(|g| {
                 for (j, value) in &values {
                     if let Some(expr) = value {
-                        g.observe_value(&j.location, expr);
+                        g.observe_paths(&j.location, expr.syntax());
                     }
                 }
                 let s = macros.scope()?;
@@ -482,40 +482,33 @@ struct Exit {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Container {
+pub(crate) enum Container {
     Result(String),
     Option,
     ControlFlow(String),
 }
 
 impl Container {
-    fn of(source: &Source, location: &Location, root: &str) -> Result<Self> {
-        let ty = return_type(location)
-            .ok_or("propagation requires the enclosing return type declaration")?;
-        let (name, arguments) = resolve::type_shape(source, location, &ty)?;
-        match (name.as_str(), arguments.as_slice()) {
-            ("core::result::Result" | "std::result::Result", [_, error]) => {
-                Ok(Self::Result(error.clone()))
+    fn of(source: &Source, location: &Location, macros: &mut Macros, root: &str) -> Result<Self> {
+        let ty = return_type(location);
+        if source
+            .world
+            .as_ref()
+            .is_none_or(|w| w.sysroot.replace(true))
+            && macros.load_scope(source, location)?
+            && let Some(graph) = macros.graph()
+        {
+            if let Some(ty) = &ty {
+                graph.observe_paths(location, ty.syntax());
             }
-            ("core::fmt::Result" | "std::fmt::Result" | "alloc::fmt::Result", []) => {
-                Ok(Self::Result(format!("{root}::fmt::Error")))
+            if let Some(container) = graph.scope().container(location, ty.as_ref(), root, |arg| {
+                resolve::retarget_type(source, location, location, arg, root).map(|t| t.to_string())
+            }) {
+                return Ok(container);
             }
-            ("std::io::Result", [_]) => Ok(Self::Result("::std::io::Error".to_owned())),
-            ("std::thread::Result", [_]) => Ok(Self::Result(format!(
-                "::std::boxed::Box<dyn {root}::any::Any + {root}::marker::Send + 'static>"
-            ))),
-            ("core::option::Option" | "std::option::Option", [_]) => Ok(Self::Option),
-            (
-                "core::ops::ControlFlow"
-                | "std::ops::ControlFlow"
-                | "core::ops::control_flow::ControlFlow",
-                [exit, ..],
-            ) => Ok(Self::ControlFlow(exit.clone())),
-            _ => Err(format!(
-                "cannot propagate through `{ty}`; supply its Result, Option or ControlFlow declaration"
-            )
-            .into()),
         }
+        let name = ty.map_or_else(|| location.node.to_string(), |ty| ty.to_string());
+        Err(format!("cannot propagate through `{name}`; supply its Result, Option or ControlFlow declaration").into())
     }
 
     fn ty(&self, root: &str, output: &str) -> String {
@@ -712,7 +705,7 @@ impl Analysis {
             let [target] = tries.as_slice() else {
                 return Err("selected region has several external return contexts".into());
             };
-            Some(Container::of(source, target, root)?)
+            Some(Container::of(source, target, &mut macros, root)?)
         } else {
             None
         };

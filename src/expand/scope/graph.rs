@@ -219,11 +219,15 @@ impl CallGraph {
         self.scope.db.is_shared()
     }
 
-    pub(crate) fn observe_value(&self, at: &Location, expr: &ast::Expr) {
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub(crate) fn observe_paths(&self, at: &Location, node: &SyntaxNode) {
         let Some(unit) = self.inventory.iter().position(|u| u.owner == at.krate) else {
             return;
         };
-        for path in expr.syntax().descendants().filter_map(ast::Path::cast) {
+        for path in node.descendants().filter_map(ast::Path::cast) {
             if path.parent_path().is_none()
                 && let Some(ns) = crate::symbol::path_namespace(&path)
             {
@@ -1090,6 +1094,22 @@ impl Observer<'_> {
                 }
                 if self.entry_active(&inv.owner, e) && e.namespace == Some(Namespace::Type) {
                     explicit_type = true;
+                    if let Some(ty) = ast::TypeAlias::cast(e.node.clone()).and_then(|a| a.ty()) {
+                        for p in ty
+                            .syntax()
+                            .descendants()
+                            .filter_map(ast::Path::cast)
+                            .filter(|p| p.parent_path().is_none())
+                        {
+                            self.resolve_path(
+                                unit,
+                                scope_mod,
+                                local_fn,
+                                &crate::resolve::path_name(&p),
+                                Some(Namespace::Type),
+                            );
+                        }
+                    }
                 }
             }
         }

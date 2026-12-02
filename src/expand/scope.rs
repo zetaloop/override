@@ -30,6 +30,7 @@ use triomphe::Arc;
 
 mod graph;
 mod inputs;
+mod render;
 pub(crate) use graph::{CallGraph, Session};
 #[cfg(feature = "build")]
 pub(super) use graph::{File, Unit};
@@ -127,6 +128,27 @@ fn at_range<N: AstNode>(root: &SyntaxNode, range: TextRange) -> Option<N> {
         .filter(|n| n.syntax().text_range() == range)
 }
 
+fn target_type<'db>(
+    sema: &hir::Semantics<'db, Db>,
+    root: &SyntaxNode,
+    range: TextRange,
+) -> Option<hir::Type<'db>> {
+    let expr = at_range::<ast::Expr>(root, range)?;
+    let ty = sema.type_of_expr(&expr)?.original;
+    match expr {
+        ast::Expr::ClosureExpr(c) => {
+            let ret = ty.as_callable(sema.db)?.return_type();
+            if c.async_token().is_some() {
+                ret.future_output(sema.db)
+            } else {
+                Some(ret)
+            }
+        }
+        ast::Expr::BlockExpr(b) if b.async_token().is_some() => ty.future_output(sema.db),
+        _ => Some(ty),
+    }
+}
+
 impl Scope {
     pub fn new(source: &Source, owner: &Location) -> EditResult<Option<Self>> {
         Ok(CallGraph::for_source(source, owner)?.map(|g| g.scope))
@@ -140,22 +162,12 @@ impl Scope {
         spelling: Option<&ast::Type>,
         written: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        use hir::HirDisplay;
         use hir_def::HasModule;
         let db: &Db = &self.db;
         hir::attach_db(db, || {
             let sema = hir::Semantics::new(db);
             let root = sema.parse_or_expand(self.file);
-            let expr = at_range::<ast::Expr>(&root, self.positions.model(target.range()))?;
-            let mut ty = sema.type_of_expr(&expr)?.original;
-            if let ast::Expr::ClosureExpr(closure) = &expr {
-                ty = ty.as_callable(db)?.return_type();
-                if closure.async_token().is_some() {
-                    ty = ty.future_output(db)?;
-                }
-            } else if matches!(&expr, ast::Expr::BlockExpr(b) if b.async_token().is_some()) {
-                ty = ty.future_output(db)?;
-            }
+            let mut ty = target_type(&sema, &root, self.positions.model(target.range()))?;
             let operands = operands
                 .map(|r| {
                     let expr = at_range(&root, self.positions.model(r?))?;
@@ -184,8 +196,75 @@ impl Scope {
             {
                 return Some(text);
             }
-            ty.display_source_code(db, self.owner.module(db), false)
-                .ok()
+            render::ty(db, self.owner.module(db), &ty)
+        })
+    }
+
+    pub(crate) fn container(
+        &self,
+        target: &Location,
+        declared: Option<&ast::Type>,
+        library: &str,
+        write_arg: impl Fn(ast::Type) -> Option<String>,
+    ) -> Option<crate::flow::Container> {
+        use crate::flow::Container;
+        use ast::HasGenericArgs;
+        use hir_def::HasModule;
+        let db: &Db = &self.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let syntax = sema.parse_or_expand(self.file);
+            let ty = if let Some(ty) = declared {
+                sema.resolve_type(&at_range(
+                    &syntax,
+                    self.positions.model(ty.syntax().text_range()),
+                )?)?
+            } else {
+                target_type(&sema, &syntax, self.positions.model(target.range()))?
+            };
+            let actual = ty.as_adt()?.as_enum()?;
+            let module = self.owner.module(db);
+            let lang = hir_def::lang_item::lang_items(db, module.krate(db));
+            let parent = |id: Option<hir_def::EnumVariantId>| {
+                Some(hir::EnumVariant::from(id?).parent_enum(db))
+            };
+            let argument = |i| {
+                if let Some(ast::Type::PathType(p)) = declared
+                    && let Some(path) = p.path()
+                    && let Some(actual_path) =
+                        at_range(&syntax, self.positions.model(path.syntax().text_range()))
+                    && matches!(sema.resolve_path(&actual_path),Some(hir::PathResolution::Def(hir::ModuleDef::Adt(hir::Adt::Enum(e)))) if e==actual)
+                    && let Some(arg) = path.segment()?.generic_arg_list()?.generic_args().nth(i)
+                    && let ast::GenericArg::TypeArg(arg) = arg
+                    && let Some(text) = arg.ty().and_then(&write_arg)
+                {
+                    return Some(text);
+                }
+                let t = ty.type_arguments().nth(i)?;
+                if t.contains_unknown() {
+                    return None;
+                }
+                let text = render::ty(db, module, &t)?;
+                Some(
+                    if let Some(tail) = text
+                        .strip_prefix("::core::")
+                        .or_else(|| text.strip_prefix("core::"))
+                    {
+                        format!("{library}::{tail}")
+                    } else {
+                        text
+                    },
+                )
+            };
+            if lang.Option.map(hir::Enum::from) == Some(actual) {
+                Some(Container::Option)
+            } else if parent(lang.ResultErr) == Some(actual) {
+                Some(Container::Result(argument(1)?))
+            } else if parent(lang.ControlFlowBreak) == Some(actual) {
+                Some(Container::ControlFlow(argument(0)?))
+            } else {
+                None
+            }
         })
     }
 
