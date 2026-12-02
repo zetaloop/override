@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use ra_ap_syntax::{
     AstNode, Edition, SyntaxKind, SyntaxNode, ast,
-    ast::{HasGenericArgs, HasName},
+    ast::{HasGenericArgs, HasGenericParams, HasName},
 };
 
 use crate::{
@@ -217,168 +217,118 @@ pub(crate) fn declarations(source: &Source) -> Vec<(String, Location)> {
 
 pub(crate) fn types_equal(
     source: &Source,
-    context: &Location,
-    left: &ast::Type,
-    right: &ast::Type,
-) -> bool {
-    #[derive(Clone, PartialEq)]
-    enum Part {
-        Name(String),
-        Declaration(SyntaxNode),
-        Argument(Vec<Part>),
+    at: &Location,
+    actual: &ast::Type,
+    expected: &ast::Type,
+) -> Result<bool> {
+    if fragment::spelling(actual.syntax()) == fragment::spelling(expected.syntax()) {
+        return Ok(true);
     }
-    fn parts(
-        defs: &[Location],
-        at: &Location,
-        node: &SyntaxNode,
-        substitutions: &[(String, Vec<Part>)],
-        aliases: &mut HashSet<SyntaxNode>,
-    ) -> Option<Vec<Part>> {
-        if let Some(inner) = ast::ParenType::cast(node.clone()).and_then(|p| p.ty()) {
-            return parts(defs, at, inner.syntax(), substitutions, aliases);
+    let range = at.at(actual.syntax().clone()).range();
+    let trait_ = ast::Impl::cast(at.node.clone())
+        .and_then(|i| i.trait_())
+        .as_ref()
+        == Some(actual);
+    if trait_
+        && expected
+            .syntax()
+            .descendants()
+            .any(|n| ast::GenericArgList::can_cast(n.kind()))
+        && let Some(imp) = ast::Impl::cast(at.node.clone())
+    {
+        let block = imp
+            .assoc_item_list()
+            .and_then(|l| l.l_curly_token())
+            .ok_or("impl has no body")?;
+        let pos = block.text_range().start();
+        let prefix = if imp
+            .where_clause()
+            .is_some_and(|w| w.syntax().last_token().is_some_and(|t| t.text() == ","))
+        {
+            " "
+        } else if imp.where_clause().is_some() {
+            ", "
+        } else {
+            " where "
+        };
+        let data = format!("{prefix}Self: {expected} ");
+        let mut text = source.to_string();
+        text.insert_str(usize::from(pos), &data);
+        let mut src = source.clone();
+        src.root = fragment::file(&text, src.edition)?;
+        let range = ra_ap_syntax::TextRange::at(
+            pos + ra_ap_syntax::TextSize::try_from(prefix.len() + 6)?,
+            expected.syntax().text_range().len(),
+        );
+        let q = ra_ap_syntax::algo::find_node_at_range::<ast::PathType>(&src.root, range)
+            .ok_or("missing queried trait")?;
+        let site = at.at(q.syntax().clone());
+        if let Some(w) = &src.world {
+            w.sysroot.set(true);
         }
-        if let Some(path) = ast::Path::cast(node.clone())
-            && path.segments().all(|s| {
-                s.name_ref().is_some()
-                    && s.parenthesized_arg_list().is_none()
-                    && s.type_anchor().is_none()
-                    && s.return_type_syntax().is_none()
+        return crate::expand::CallGraph::for_source(&src, &site)?
+            .and_then(|g| {
+                for t in [actual.syntax(), q.syntax()] {
+                    g.observe_paths(at, t);
+                }
+                g.scope()
+                    .same_bound(at.at(actual.syntax().clone()).range(), range)
             })
-            && path
-                .qualifier()
-                .is_none_or(|p| p.segments().all(|s| s.generic_arg_list().is_none()))
-        {
-            let name = path_name(&path);
-            let args = path.segment()?.generic_arg_list();
-            if args.is_none()
-                && let Some((_, value)) = substitutions.iter().find(|(p, _)| p == &name)
-            {
-                return Some(value.clone());
-            }
-            let ns = if path
-                .syntax()
-                .parent()
-                .is_some_and(|n| ast::PathExpr::can_cast(n.kind()))
-            {
-                Namespace::Value
-            } else {
-                Namespace::Type
-            };
-            let bindings = symbol::lookup(defs, at, &name, Some(ns), &mut HashSet::new());
-            let mut result = match bindings.as_slice() {
-                [b] if b.unresolved.is_none() => {
-                    let declaration = &b.declaration.node;
-                    let body =
-                        ast::TypeAlias::cast(declaration.clone()).and_then(|alias| alias.ty());
-                    let generics = declaration.children().find_map(ast::GenericParamList::cast);
-                    if body.is_some() || generics.is_some() {
-                        let mut actual = args
-                            .iter()
-                            .flat_map(|l| l.generic_args())
-                            .map(|arg| {
-                                Some((
-                                    arg.clone(),
-                                    parts(defs, at, arg.syntax(), substitutions, aliases)?,
-                                ))
-                            })
-                            .collect::<Option<Vec<_>>>()?
-                            .into_iter()
-                            .peekable();
-                        let mut params = Vec::new();
-                        for p in generics.into_iter().flat_map(|l| l.generic_params()) {
-                            let key = p
-                                .syntax()
-                                .children()
-                                .find(|n| {
-                                    matches!(n.kind(), SyntaxKind::NAME | SyntaxKind::LIFETIME)
-                                })?
-                                .to_string();
-                            let value = if matches!(p, ast::GenericParam::LifetimeParam(_))
-                                && !matches!(
-                                    actual.peek(),
-                                    Some((ast::GenericArg::LifetimeArg(_), _))
-                                ) {
-                                vec![Part::Name("'_".into())]
-                            } else if let Some((_, value)) = actual.next_if(|(arg, _)| {
-                                !matches!(arg, ast::GenericArg::AssocTypeArg(_))
-                            }) {
-                                value
-                            } else {
-                                let default = match p {
-                                    ast::GenericParam::TypeParam(t) => {
-                                        t.default_type()?.syntax().clone()
-                                    }
-                                    ast::GenericParam::ConstParam(c) => {
-                                        c.default_val()?.syntax().clone()
-                                    }
-                                    _ => return None,
-                                };
-                                if !aliases.insert(default.clone()) {
-                                    return None;
-                                }
-                                let value =
-                                    parts(defs, &b.declaration, &default, &params, aliases)?;
-                                aliases.remove(&default);
-                                value
-                            };
-                            params.push((key, value));
-                        }
-                        if let Some(body) = body {
-                            if actual.next().is_some() || !aliases.insert(declaration.clone()) {
-                                return None;
-                            }
-                            let value =
-                                parts(defs, &b.declaration, body.syntax(), &params, aliases);
-                            aliases.remove(declaration);
-                            return value;
-                        }
-                        let mut result = vec![Part::Declaration(declaration.clone())];
-                        result.extend(params.into_iter().map(|(_, v)| Part::Argument(v)));
-                        for (arg, v) in actual {
-                            if !matches!(arg, ast::GenericArg::AssocTypeArg(_)) {
-                                return None;
-                            }
-                            result.push(Part::Argument(v));
-                        }
-                        return Some(result);
-                    }
-                    vec![Part::Declaration(b.declaration.node.clone())]
-                }
-                [b] if b.imports.is_empty() && path.qualifier().is_none() => vec![Part::Name(name)],
-                [b] => vec![Part::Name(b.unresolved.clone()?)],
-                [] => vec![Part::Name(name)],
-                _ => return None,
-            };
-            if let Some(args) = args {
-                result.extend(parts(defs, at, args.syntax(), substitutions, aliases)?);
-            }
-            return Some(result);
-        }
-        if ast::Lifetime::can_cast(node.kind())
-            && let Some((_, value)) = substitutions.iter().find(|(p, _)| p == &node.to_string())
-        {
-            return Some(value.clone());
-        }
-        let mut result = Vec::new();
-        for element in node.children_with_tokens() {
-            match element {
-                ra_ap_syntax::NodeOrToken::Node(n) => {
-                    result.extend(parts(defs, at, &n, substitutions, aliases)?)
-                }
-                ra_ap_syntax::NodeOrToken::Token(t) if !t.kind().is_trivia() => {
-                    result.push(Part::Name(t.text().to_owned()))
-                }
-                _ => {}
-            }
-        }
-        Some(result)
+            .ok_or_else(|| {
+                format!("cannot resolve `{actual}` and `{expected}` in the selected implementation")
+                    .into()
+            });
     }
-    let defs = declarations(source)
-        .into_iter()
-        .map(|(_, at)| at)
-        .collect::<Vec<_>>();
-    let resolve = |ty: &ast::Type| parts(&defs, context, ty.syntax(), &[], &mut HashSet::new());
-    resolve(left).is_some_and(|left| Some(left) == resolve(right))
+    if trait_
+        && let (ast::Type::PathType(a), ast::Type::PathType(b)) = (actual, expected)
+        && let Some(b) = b
+            .path()
+            .filter(|p| p.segments().all(|s| s.generic_arg_list().is_none()))
+    {
+        let compare = || {
+            let graph = crate::expand::CallGraph::for_source(source, at)?
+                .ok_or("trait scope is unavailable")?;
+            for path in [a.path().as_ref(), Some(&b)].into_iter().flatten() {
+                graph.observe_paths(at, path.syntax());
+            }
+            graph
+                .scope()
+                .implements(range, &b, at.edition)
+                .ok_or_else(|| format!("cannot resolve trait `{b}` in the selected scope").into())
+        };
+        let result = compare();
+        if result.is_err()
+            && let Some(w) = &source.world
+        {
+            w.sysroot.set(true);
+        }
+        return result;
+    }
+    let mut text = source.to_string();
+    let query = format!("({actual}, {expected})");
+    text.replace_range(std::ops::Range::<usize>::from(range), &query);
+    let mut src = source.clone();
+    src.root = fragment::file(&text, src.edition)?;
+    let r = ra_ap_syntax::TextRange::at(range.start(), ra_ap_syntax::TextSize::of(query.as_str()));
+    let node = src
+        .root
+        .covering_element(r)
+        .ancestors()
+        .next()
+        .ok_or("missing type query in source context")?;
+    let site = at.at(node);
+    if let Some(world) = &src.world {
+        world.sysroot.set(true);
+    }
+    let result = crate::expand::CallGraph::for_source(&src, &site)?.and_then(|g| {
+        for ty in [actual, expected] {
+            g.observe_paths(at, ty.syntax());
+        }
+        g.scope().equivalent(r)
+    });
+    result.ok_or_else(|| {
+        format!("cannot resolve `{actual}` and `{expected}` in the selected scope").into()
+    })
 }
 
 pub(crate) fn import_path(tree: &ast::UseTree) -> String {

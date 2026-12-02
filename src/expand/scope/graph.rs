@@ -258,7 +258,12 @@ impl CallGraph {
 
     fn new(source: &Source, site: &Location, mut units: Vec<Unit>) -> Option<Self> {
         use salsa::Setter as _;
-        let f = site.ancestors().into_iter().find_map(ast::Fn::cast)?;
+        let owner = site
+            .ancestors()
+            .into_iter()
+            .find_map(ast::Fn::cast)
+            .map(|f| site.at(f.syntax().clone()))
+            .unwrap_or_else(|| site.clone());
         let base = units.len();
         let libraries = if source.world.as_ref().is_none_or(|c| c.sysroot.get()) {
             crate::sysroot::CRATES
@@ -536,7 +541,7 @@ impl CallGraph {
             db,
             crates[0],
             caller,
-            &site.at(f.syntax().clone()),
+            &owner,
             Some(world.clone()),
             current.positions.clone(),
         )?;
@@ -582,7 +587,7 @@ impl CallGraph {
         use hir_def::resolver::HasResolver;
         use hir_expand::{HirFileId, MacroDefKind};
         let db: &Db = &self.scope.db;
-        let (_, map) = Body::with_source_map(db, self.scope.owner);
+        let (_, map) = Body::with_source_map(db, self.scope.owner?);
         let id = if original {
             self.scope
                 .source_call(call)
@@ -633,7 +638,7 @@ impl CallGraph {
                 span::SyntaxContext::root(origin.edition)
             })?;
             self.scope
-                .owner
+                .owner?
                 .resolver(db)
                 .resolve_path_as_macro_def(db, &path, None)?
         } else {
@@ -1207,7 +1212,7 @@ impl CallGraph {
             .context(origin.range(), &symbol)
             .and_then(|(scope, _)| scope);
         let db: &Db = &self.scope.db;
-        let resolver = resolver_for_scope(db, self.scope.owner, scope);
+        let resolver = resolver_for_scope(db, self.scope.owner?, scope);
         globs.iter().all(|u| {
             let target = crate::symbol::import_target(u);
             let Ok(path) = crate::fragment::file(&format!("use {target};"), origin.edition)

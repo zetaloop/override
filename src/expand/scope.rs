@@ -115,7 +115,7 @@ pub(crate) struct Scope {
     positions: inputs::Positions,
     case: Option<std::rc::Rc<crate::condition::Case>>,
     db: graph::Lease,
-    owner: DefWithBodyId,
+    owner: Option<DefWithBodyId>,
     file: hir_expand::HirFileId,
     expressions: Vec<(TextRange, ExprId)>,
 }
@@ -152,6 +152,179 @@ fn target_type<'db>(
 impl Scope {
     pub fn new(source: &Source, owner: &Location) -> EditResult<Option<Self>> {
         Ok(CallGraph::for_source(source, owner)?.map(|g| g.scope))
+    }
+
+    pub(crate) fn implements(
+        &self,
+        actual: TextRange,
+        expected: &ast::Path,
+        edition: ra_ap_syntax::Edition,
+    ) -> Option<bool> {
+        let db: &Db = &self.db;
+        let sema = hir::Semantics::new(db);
+        let syntax = sema.parse_or_expand(self.file);
+        let path = at_range::<ast::PathType>(&syntax, self.positions.model(actual))?.path()?;
+        let actual = sema.resolve_trait(&path)?;
+        let scope = sema.scope(path.syntax())?;
+        let expected = ModPath::from_src(db, expected.clone(), &mut |_| {
+            span::SyntaxContext::root(edition)
+        })?;
+        scope.resolve_mod_path(&expected).find_map(|d| match d {
+            hir::ItemInNs::Types(hir::ModuleDef::Trait(t)) => Some(t == actual),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn same_bound(&self, left: TextRange, right: TextRange) -> Option<bool> {
+        use ast::HasGenericArgs;
+        let db: &Db = &self.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(self.file);
+            let path = |r| at_range::<ast::PathType>(&tree, self.positions.model(r))?.path();
+            let a = path(left)?;
+            let b = path(right)?;
+            if sema.resolve_trait(&a)? != sema.resolve_trait(&b)? {
+                return Some(false);
+            }
+            let args = |p: &ast::Path| {
+                Some(
+                    p.segment()?
+                        .generic_arg_list()
+                        .into_iter()
+                        .flat_map(|l| l.generic_args())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let lhs = args(&a)?;
+            let rhs = args(&b)?;
+            let imp = a.syntax().ancestors().find_map(ast::Impl::cast)?;
+            let reference = sema.to_def(&imp)?.trait_ref(db)?;
+            for (i, r) in rhs.iter().enumerate() {
+                match r {
+                    ast::GenericArg::TypeArg(r) => {
+                        let x = reference.get_type_argument(i + 1)?;
+                        let y = sema.resolve_type(&r.ty()?)?;
+                        if x.contains_unknown() || y.contains_unknown() {
+                            return None;
+                        }
+                        if x != y && !x.could_unify_with_deeply(db, &y) {
+                            return Some(false);
+                        }
+                    }
+                    _ if lhs.get(i).is_some_and(|l| {
+                        crate::fragment::spelling(l.syntax())
+                            == crate::fragment::spelling(r.syntax())
+                    }) => {}
+                    _ => return None,
+                }
+            }
+            Some(true)
+        })
+    }
+
+    pub(crate) fn equivalent(&self, query: TextRange) -> Option<bool> {
+        use ast::HasGenericArgs;
+        use hir::PathResolution;
+        let db: &Db = &self.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let syntax = sema.parse_or_expand(self.file);
+            let r = self.positions.model(query);
+            let tuples = if let Some(pair) = at_range::<ast::TupleType>(&syntax, r) {
+                vec![pair]
+            } else {
+                let token = syntax.token_at_offset(r.start()).right_biased()?;
+                sema.descend_into_macros_exact(token)
+                    .into_iter()
+                    .filter_map(|t| t.parent_ancestors().find_map(ast::TupleType::cast))
+                    .collect()
+            };
+            let mut answers = Vec::new();
+            for pair in tuples {
+                let mut fields = pair.fields();
+                let a = fields.next()?;
+                let b = fields.next()?;
+                {
+                    let l = sema.resolve_type(&a)?;
+                    let r = sema.resolve_type(&b)?;
+                    if l.contains_unknown() || r.contains_unknown() {
+                        let (Some(left), Some(right)) = (l.as_adt(), r.as_adt()) else {
+                            return None;
+                        };
+                        if left != right {
+                            answers.push(false);
+                            continue;
+                        }
+                        let generic = sema
+                            .source(left)?
+                            .value
+                            .syntax()
+                            .children()
+                            .find_map(ast::GenericParamList::cast)?;
+                        let arguments = |t: ast::Type| {
+                            let ast::Type::PathType(p) = t else {
+                                return None;
+                            };
+                            let path = p.path()?;
+                            if !matches!(sema.resolve_path(&path), Some(PathResolution::Def(hir::ModuleDef::Adt(d))) if d==left)
+                            {
+                                return None;
+                            }
+                            let mut supplied = path
+                                .segment()?
+                                .generic_arg_list()
+                                .into_iter()
+                                .flat_map(|l| l.generic_args())
+                                .peekable();
+                            let mut constants = Vec::new();
+                            for param in generic.generic_params() {
+                                match param {
+                                    ast::GenericParam::LifetimeParam(_) => {
+                                        supplied.next_if(|a| {
+                                            matches!(a, ast::GenericArg::LifetimeArg(_))
+                                        });
+                                    }
+                                    ast::GenericParam::TypeParam(_) => {
+                                        supplied
+                                            .next_if(|a| matches!(a, ast::GenericArg::TypeArg(_)));
+                                    }
+                                    ast::GenericParam::ConstParam(c) => {
+                                        let value = match supplied.next() {
+                                            Some(ast::GenericArg::ConstArg(a)) => a,
+                                            Some(_) => return None,
+                                            None => c.default_val()?,
+                                        };
+                                        let ast::Expr::Literal(l) = value.expr()? else {
+                                            return None;
+                                        };
+                                        let ast::LiteralKind::IntNumber(n) = l.kind() else {
+                                            return None;
+                                        };
+                                        constants.push(n.value().ok()?);
+                                    }
+                                }
+                            }
+                            (!constants.is_empty() && supplied.next().is_none())
+                                .then_some(constants)
+                        };
+                        let (mut aa, mut ba) = (l.type_arguments(), r.type_arguments());
+                        let mut same = true;
+                        for (l, r) in aa.by_ref().zip(ba.by_ref()) {
+                            if l.contains_unknown() || r.contains_unknown() {
+                                return None;
+                            }
+                            same &= l == r || l.could_unify_with_deeply(db, &r);
+                        }
+                        answers.push(same && arguments(a)? == arguments(b)?);
+                    } else {
+                        answers.push(l == r || l.could_unify_with_deeply(db, &r));
+                    }
+                }
+            }
+            let first = *answers.first()?;
+            answers.iter().all(|&v| v == first).then_some(first)
+        })
     }
 
     pub fn exit_type(
@@ -196,7 +369,7 @@ impl Scope {
             {
                 return Some(text);
             }
-            render::ty(db, self.owner.module(db), &ty)
+            render::ty(db, self.owner?.module(db), &ty)
         })
     }
 
@@ -223,7 +396,7 @@ impl Scope {
                 target_type(&sema, &syntax, self.positions.model(target.range()))?
             };
             let actual = ty.as_adt()?.as_enum()?;
-            let module = self.owner.module(db);
+            let module = self.owner?.module(db);
             let lang = hir_def::lang_item::lang_items(db, module.krate(db));
             let parent = |id: Option<hir_def::EnumVariantId>| {
                 Some(hir::EnumVariant::from(id?).parent_enum(db))
@@ -277,6 +450,17 @@ impl Scope {
         positions: inputs::Positions,
     ) -> Option<Self> {
         use hir_def::HasModule;
+        if !ast::Fn::can_cast(owner.node.kind()) {
+            return Some(Self {
+                original: owner.file_root().clone(),
+                positions,
+                case,
+                db,
+                owner: None,
+                file: caller.into(),
+                expressions: Vec::new(),
+            });
+        }
         let mut modules = crate_def_map(&*db, krate)
             .modules()
             .map(|(_, m)| m)
@@ -349,7 +533,7 @@ impl Scope {
                         positions,
                         case,
                         db,
-                        owner,
+                        owner: Some(owner),
                         file: loc.file_id,
                         expressions,
                     });
@@ -395,7 +579,7 @@ impl Scope {
 
     fn call_id(&self, call: &ast::MacroCall) -> Option<hir_expand::MacroCallId> {
         let db: &Db = &self.db;
-        let (_, map) = Body::with_source_map(db, self.owner);
+        let (_, map) = Body::with_source_map(db, self.owner?);
         if self.file.file_id().is_some() {
             return map.expansion(InFile::new(self.file, call));
         }
@@ -411,8 +595,8 @@ impl Scope {
     pub fn binding_user(&self, call: TextRange, name: &str) -> Option<TextRange> {
         let call = self.positions.model(call);
         let db: &Db = &self.db;
-        let (body, map) = Body::with_source_map(db, self.owner);
-        let scopes = ExprScopes::of(db, self.owner);
+        let (body, map) = Body::with_source_map(db, self.owner?);
+        let scopes = ExprScopes::of(db, self.owner?);
         let name = Name::new_root(crate::resolve::ident(name));
         self.expressions
             .iter()
@@ -426,7 +610,7 @@ impl Scope {
                 if p.mod_path()?.segments() != std::slice::from_ref(&name) {
                     return None;
                 }
-                let resolver = resolver_for_scope(db, self.owner, scopes.scope_for(id));
+                let resolver = resolver_for_scope(db, self.owner?, scopes.scope_for(id));
                 let ResolveValueResult::ValueNs(ValueNs::LocalBinding(b)) =
                     resolver.resolve_path_in_value_ns(db, p, body.expr_path_hygiene(id))?
                 else {
@@ -452,6 +636,9 @@ impl Scope {
         ranges: impl Iterator<Item = TextRange>,
         names: &mut std::collections::HashSet<String>,
     ) {
+        let Some(owner) = self.owner else {
+            return;
+        };
         let mut seen = std::collections::HashSet::new();
         let name = Name::new_root("");
         for scope in ranges
@@ -463,7 +650,7 @@ impl Scope {
         {
             let db: &Db = &self.db;
             names.extend(
-                resolver_for_scope(db, self.owner, scope)
+                resolver_for_scope(db, owner, scope)
                     .names_in_scope(db)
                     .into_keys()
                     .map(|n| n.as_str().to_owned()),
@@ -472,14 +659,17 @@ impl Scope {
     }
 
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
+        let Some(owner) = self.owner else {
+            return Vec::new();
+        };
         let range = self.positions.model(range);
         self.observe(range, name, true);
         let db: &Db = &self.db;
         let Some((scope, _)) = self.context(range, &Name::new_root(name)) else {
             return Vec::new();
         };
-        let scopes = ExprScopes::of(db, self.owner);
-        let krate = resolver_for_scope(db, self.owner, scope).krate();
+        let scopes = ExprScopes::of(db, owner);
+        let krate = resolver_for_scope(db, owner, scope).krate();
         let mut found = Vec::new();
         for block in scopes.scope_chain(scope).filter_map(|s| scopes.block(s)) {
             let map = block_def_map(db, block);
@@ -516,8 +706,8 @@ impl Scope {
 
     fn context(&self, at: TextRange, name: &Name) -> Option<(Option<ScopeId>, HygieneId)> {
         let db: &Db = &self.db;
-        let body = Body::of(db, self.owner);
-        let scopes = ExprScopes::of(db, self.owner);
+        let body = Body::of(db, self.owner?);
+        let scopes = ExprScopes::of(db, self.owner?);
         let (id,_,exact)=self.expressions.iter().filter_map(|&(r,id)|{
             if !r.contains_range(at){return None}
             let exact=matches!(&body[id],Expr::Path(p) if p.mod_path().is_some_and(|p|p.segments()==std::slice::from_ref(name)));
@@ -548,7 +738,10 @@ impl Scope {
         let helper = scope.positions.model(helper);
         scope.observe(at, name, false);
         let db: &Db = &scope.db;
-        let (_, map) = Body::with_source_map(db, scope.owner);
+        let (_, map) = Body::with_source_map(
+            db,
+            scope.owner.ok_or("block macro has no enclosing function")?,
+        );
         let file = scope.file;
         let mut macros = super::Macros::default();
         for site in calls {
@@ -577,7 +770,11 @@ impl Scope {
         let (s, hygiene) = scope
             .context(at, &symbol)
             .ok_or("block-local call has no scope")?;
-        let resolver = resolver_for_scope(db, scope.owner, s);
+        let resolver = resolver_for_scope(
+            db,
+            scope.owner.ok_or("block macro has no enclosing function")?,
+            s,
+        );
         let Some(ResolveValueResult::ValueNs(resolved)) =
             resolver.resolve_path_in_value_ns(db, &name_path(symbol), hygiene)
         else {
@@ -651,7 +848,7 @@ impl Scope {
         let db: &Db = &self.db;
         let name = Name::new_root(name.trim_start_matches("r#"));
         let (scope, hygiene) = self.context(at, &name)?;
-        let resolver = resolver_for_scope(db, self.owner, scope);
+        let resolver = resolver_for_scope(db, self.owner?, scope);
         let path = name_path(name.clone());
         let (file, import) = match namespace {
             Namespace::Value => {
@@ -674,7 +871,7 @@ impl Scope {
                     ValueNs::EnumVariantId(v) => (v.into(), v.lookup(db).id.file_id),
                     _ => return None,
                 };
-                let scopes = ExprScopes::of(db, self.owner);
+                let scopes = ExprScopes::of(db, self.owner?);
                 let import = scopes.scope_chain(scope).find_map(|s| {
                     let block = scopes.block(s)?;
                     let blocks = block_def_map(db, block);
@@ -774,6 +971,9 @@ impl crate::condition::Case {
 
 impl Scope {
     fn observe(&self, range: TextRange, name: &str, method: bool) {
+        let Some(owner) = self.owner else {
+            return;
+        };
         let Some(case) = &self.case else { return };
         let db: &Db = &self.db;
         let root = self.file.parse_or_expand(db);
@@ -785,7 +985,7 @@ impl Scope {
             return;
         };
         let blocks: Vec<_> = site.ancestors().filter_map(ast::StmtList::cast).collect();
-        let (_, map) = Body::with_source_map(db, self.owner);
+        let (_, map) = Body::with_source_map(db, owner);
         for block in &blocks {
             for call in block
                 .syntax()

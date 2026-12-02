@@ -104,7 +104,7 @@ impl Selector {
 
     pub(crate) fn conditional(&self) -> bool {
         self.steps.iter().any(|step| match step {
-            Step::Cfg(_) => true,
+            Step::Cfg(_) | Step::Type(_) | Step::Trait(_) => true,
             Step::Has(s) | Step::And(s) | Step::Not(s) | Step::Child(s) => s.conditional(),
             Step::Or(l, r) => l.conditional() || r.conditional(),
             Step::Region(a, b) => a.conditional() || b.conditional(),
@@ -353,17 +353,15 @@ impl Selector {
                                 &scope.at(implementation.syntax().clone()),
                                 &ty,
                                 &expected,
-                            )
+                            )?
                         {
                             next.push(scope.clone());
                         }
                     }
                     Step::Type(text) => {
                         let expected = fragment::ty(text, source.edition)?;
-                        if scope
-                            .object()
-                            .and_then(resolve::node_type)
-                            .is_some_and(|ty| resolve::types_equal(source, scope, &ty, &expected))
+                        if let Some(ty) = scope.object().and_then(resolve::node_type)
+                            && resolve::types_equal(source, scope, &ty, &expected)?
                         {
                             next.push(scope.clone());
                         }
