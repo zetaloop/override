@@ -17,7 +17,7 @@ pub struct Source {
     pub(crate) root: SyntaxNode,
     pub(crate) edition: Edition,
     pub(crate) module: String,
-    pub(crate) modules: Vec<(String, SyntaxNode, Edition)>,
+    modules: Vec<(Option<String>, SyntaxNode, Edition)>,
     methods: Vec<(SyntaxToken, Target)>,
 }
 
@@ -76,7 +76,7 @@ impl Source {
 
     pub fn add_source(&mut self, module: &str, source: &Source) {
         self.modules
-            .push((module.to_owned(), source.root.clone(), source.edition));
+            .push((Some(module.to_owned()), source.root.clone(), source.edition));
     }
 
     pub fn add_dependency(&mut self, alias: &str, source: impl crate::Dependency) -> Result<()> {
@@ -147,7 +147,11 @@ impl Source {
 
     pub(crate) fn roots(&self) -> impl Iterator<Item = Location> + '_ {
         std::iter::once((&self.module, &self.root, self.edition))
-            .chain(self.modules.iter().map(|(m, r, e)| (m, r, *e)))
+            .chain(
+                self.modules
+                    .iter()
+                    .map(|(m, r, e)| (m.as_ref().unwrap_or(&self.module), r, *e)),
+            )
             .map(|(module, node, edition)| {
                 let mut root = Location::root(node.clone(), edition);
                 root.module = module.clone();
@@ -187,7 +191,7 @@ impl Source {
                 pattern.syntax().clone_subtree()
             }
         };
-        self.modules.push((self.module.clone(), root, self.edition));
+        self.modules.push((None, root, self.edition));
         Ok(())
     }
 

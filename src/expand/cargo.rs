@@ -373,6 +373,7 @@ impl<'a> Modules<'a> {
             conditions: conditions.to_vec(),
             text,
             syntax: root.clone(),
+            positions: Default::default(),
         });
         self.children(
             &root,

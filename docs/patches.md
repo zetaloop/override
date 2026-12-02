@@ -62,14 +62,13 @@ Existing code continues to import `either::Either`, and discarding an `Either` v
 
 ## Editing across files
 
-Paths passed to `edit` and `read` are relative to the prepared directory. When an edit needs declarations from another module, read that file and attach it as context:
+Paths passed to `edit` and `read` are relative to the prepared directory. Cargo targets supply their module and dependency context for semantic analysis. Additional declarations can describe code supplied by a build script, for example:
 
 ```rust
-let declarations = sources.read("src/shared.rs")?;
 sources.edit("src/worker.rs", |source| {
-    source.set_module("worker")?;
-    source.add_source("shared", &declarations);
-    source.select(item("Worker::run"))?.set_visibility("pub(crate)")
+    source.add_dependency("wire", "pub mod schema { pub struct Id(pub u32); }")?;
+    source.select(item("Worker::run").if_expr())?
+        .control_flow().extract("fn check(id: wire::schema::Id)", &["id"])
 })?;
 ```
 

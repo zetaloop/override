@@ -91,7 +91,7 @@ impl<T> Predicate<T> {
 }
 
 impl Predicate {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             Self::Atom(s) => s.clone(),
             Self::Not(p) => format!("not({})", p.text()),

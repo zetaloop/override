@@ -9,6 +9,7 @@ pub(crate) struct File {
     pub conditions: Vec<crate::condition::Predicate>,
     pub text: Option<std::rc::Rc<str>>,
     pub syntax: SyntaxNode,
+    pub positions: super::inputs::Positions,
 }
 
 type RootKey = (String, VfsPath, base_db::TargetKind, ra_ap_syntax::Edition);
@@ -523,12 +524,17 @@ impl CallGraph {
         }
         let (caller_id, caller_edition) = caller_info?;
         let caller = base_db::EditionedFileId::new(&*db, caller_id, caller_edition);
+        let current = units[0]
+            .files
+            .iter()
+            .find(|f| Some(&f.path) == units[0].current.as_ref())?;
         let scope = Scope::in_file(
             db,
             crates[0],
             caller,
             &site.at(f.syntax().clone()),
             Some(world.clone()),
+            current.positions.clone(),
         )?;
         Some(Self {
             scope,
@@ -541,74 +547,25 @@ impl CallGraph {
     }
     pub(crate) fn for_source(source: &Source, site: &Location) -> EditResult<Option<Self>> {
         #[cfg(feature = "build")]
-        if let Some(input) = &source.input {
+        let cargo = if let Some(input) = &source.input {
             let world = source.world.clone().unwrap_or_default();
             if let Some(context) = &world.site {
-                let units = input.graph(source, &world, context)?;
-                return Ok(Self::new(source, site, units));
-            }
-            if !world.discover(source)? {
+                Some(input.graph(source, &world, context)?)
+            } else if world.discover(source)? {
+                None
+            } else {
                 return Ok(None);
             }
-        }
-        let mut units = Vec::new();
-        let mut ids = std::collections::HashMap::new();
-        fn add(
-            src: &Source,
-            units: &mut Vec<Unit>,
-            ids: &mut std::collections::HashMap<*const Source, usize>,
-        ) -> usize {
-            if let Some(&i) = ids.get(&(src as *const Source)) {
-                return i;
-            }
-            let i = units.len();
-            ids.insert(src as *const Source, i);
-            let mut files = Vec::new();
-            let mut root = None;
-            for loc in src.roots() {
-                let p = VfsPath::new_virtual_path(if loc.module.is_empty() {
-                    format!("/{i}/lib.rs")
-                } else {
-                    format!("/{i}/{}.rs", loc.module.replace("::", "/"))
-                });
-                if loc.module.is_empty() {
-                    root = Some(p.clone());
-                }
-                files.push(File {
-                    path: p,
-                    module: loc.module,
-                    conditions: Vec::new(),
-                    text: None,
-                    syntax: loc.root,
-                });
-            }
-            let current = files[0].path.clone();
-            let root = root.unwrap_or_else(|| current.clone());
-            units.push(Unit {
-                files,
-                root,
-                kind: TargetKind::Lib {
-                    is_proc_macro: false,
-                },
-                edition: src.edition(),
-                world: if i == 0 {
-                    String::new()
-                } else {
-                    format!("memory:{i}")
-                },
-                available: Vec::new(),
-                fixed: Vec::new(),
-                deps: Vec::new(),
-                current: (i == 0).then_some(current),
-            });
-            for (alias, dep) in &src.dependencies {
-                let j = add(dep, units, ids);
-                units[i].deps.push((alias.clone(), j));
-            }
-            i
-        }
-        add(source, &mut units, &mut ids);
-        Ok(Self::new(source, site, units))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "build"))]
+        let cargo = None;
+        Ok(Self::new(
+            source,
+            site,
+            super::inputs::assemble(source, cargo)?,
+        ))
     }
 
     pub fn binding(
@@ -623,7 +580,9 @@ impl CallGraph {
         let db: &Db = &self.scope.db;
         let (_, map) = Body::with_source_map(db, self.scope.owner);
         let id = if original {
-            self.scope.call_id(call)
+            self.scope
+                .source_call(call)
+                .and_then(|call| self.scope.call_id(&call))
         } else {
             parent.and_then(|p| map.expansion(InFile::new(HirFileId::from(p), call)))
         };

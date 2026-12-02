@@ -29,6 +29,7 @@ use salsa::Durability;
 use triomphe::Arc;
 
 mod graph;
+mod inputs;
 pub(crate) use graph::{CallGraph, Session};
 #[cfg(feature = "build")]
 pub(super) use graph::{File, Unit};
@@ -109,6 +110,8 @@ impl SourceDatabase for Db {
 }
 
 pub(crate) struct Scope {
+    original: SyntaxNode,
+    positions: inputs::Positions,
     case: Option<std::rc::Rc<crate::condition::Case>>,
     db: graph::Lease,
     owner: DefWithBodyId,
@@ -143,7 +146,7 @@ impl Scope {
         hir::attach_db(db, || {
             let sema = hir::Semantics::new(db);
             let root = sema.parse_or_expand(self.file);
-            let expr = at_range::<ast::Expr>(&root, target.range())?;
+            let expr = at_range::<ast::Expr>(&root, self.positions.model(target.range()))?;
             let mut ty = sema.type_of_expr(&expr)?.original;
             if let ast::Expr::ClosureExpr(closure) = &expr {
                 ty = ty.as_callable(db)?.return_type();
@@ -155,7 +158,7 @@ impl Scope {
             }
             let operands = operands
                 .map(|r| {
-                    let expr = at_range(&root, r?)?;
+                    let expr = at_range(&root, self.positions.model(r?))?;
                     Some(sema.type_of_expr(&expr)?.original)
                 })
                 .collect::<Option<Vec<_>>>();
@@ -174,7 +177,8 @@ impl Scope {
             }
             if let Some(original) = spelling
                 && original.syntax().ancestors().last().as_ref() == Some(target.file_root())
-                && let Some(declared) = at_range(&root, original.syntax().text_range())
+                && let Some(declared) =
+                    at_range(&root, self.positions.model(original.syntax().text_range()))
                 && sema.resolve_type(&declared).as_ref() == Some(&ty)
                 && let Some(text) = written()
             {
@@ -191,6 +195,7 @@ impl Scope {
         caller: base_db::EditionedFileId,
         owner: &Location,
         case: Option<std::rc::Rc<crate::condition::Case>>,
+        positions: inputs::Positions,
     ) -> Option<Self> {
         use hir_def::HasModule;
         let mut modules = crate_def_map(&*db, krate)
@@ -236,8 +241,9 @@ impl Scope {
                         .map(|f| f.syntax())
                         .original_file_range_with_macro_call_input(&*db)
                         .range;
-                    if range != owner.range() {
-                        if range.contains_range(owner.range()) {
+                    let selected = positions.model(owner.range());
+                    if range != selected {
+                        if range.contains_range(selected) {
                             modules.extend(
                                 Body::of(&*db, f.into())
                                     .blocks(&*db)
@@ -246,6 +252,7 @@ impl Scope {
                         }
                         continue;
                     }
+                    let original = owner.file_root().clone();
                     let owner = f.into();
                     let (body, map) = Body::with_source_map(&*db, owner);
                     let expressions = body
@@ -259,6 +266,8 @@ impl Scope {
                         })
                         .collect();
                     return Some(Self {
+                        original,
+                        positions,
                         case,
                         db,
                         owner,
@@ -275,6 +284,7 @@ impl Scope {
         let db: &Db = &self.db;
         let source = self.file.original_file_respecting_includes(db);
         let syntax = source.parse(db).syntax_node();
+        let range = self.positions.model(range);
         if !syntax.text_range().contains_range(range) {
             return None;
         }
@@ -286,7 +296,22 @@ impl Scope {
         let def = id.loc(db).def.ast_id();
         let file = def.either(|a| a.file_id, |a| a.file_id);
         let original = file.original_call_node(db)?;
-        (original.file_id == source).then(|| original.value.text_range())
+        (original.file_id == source).then(|| self.positions.source(original.value.text_range()))?
+    }
+
+    fn source_call(&self, call: &ast::MacroCall) -> Option<ast::MacroCall> {
+        if self.positions.is_empty() {
+            return Some(call.clone());
+        }
+        let db: &Db = &self.db;
+        at_range(
+            &self
+                .file
+                .original_file_respecting_includes(db)
+                .parse(db)
+                .syntax_node(),
+            self.positions.model(call.syntax().text_range()),
+        )
     }
 
     fn call_id(&self, call: &ast::MacroCall) -> Option<hir_expand::MacroCallId> {
@@ -305,38 +330,42 @@ impl Scope {
     }
 
     pub fn binding_user(&self, call: TextRange, name: &str) -> Option<TextRange> {
+        let call = self.positions.model(call);
         let db: &Db = &self.db;
         let (body, map) = Body::with_source_map(db, self.owner);
         let scopes = ExprScopes::of(db, self.owner);
         let name = Name::new_root(crate::resolve::ident(name));
-        self.expressions.iter().find_map(|&(range, id)| {
-            if call.contains_range(range) {
-                return None;
-            }
-            let Expr::Path(p) = &body[id] else {
-                return None;
-            };
-            if p.mod_path()?.segments() != std::slice::from_ref(&name) {
-                return None;
-            }
-            let resolver = resolver_for_scope(db, self.owner, scopes.scope_for(id));
-            let ResolveValueResult::ValueNs(ValueNs::LocalBinding(b)) =
-                resolver.resolve_path_in_value_ns(db, p, body.expr_path_hygiene(id))?
-            else {
-                return None;
-            };
-            map.patterns_for_binding(b)
-                .iter()
-                .filter_map(|&id| map.pat_syntax(id).ok())
-                .any(|p| {
-                    let n = p.value.to_node(&p.file_id.parse_or_expand(db));
-                    let r = InFile::new(p.file_id, n.syntax())
-                        .original_file_range_with_macro_call_input(db);
-                    r.file_id == self.file.original_file_respecting_includes(db)
-                        && call.contains_range(r.range)
-                })
-                .then_some(range)
-        })
+        self.expressions
+            .iter()
+            .find_map(|&(range, id)| {
+                if call.contains_range(range) {
+                    return None;
+                }
+                let Expr::Path(p) = &body[id] else {
+                    return None;
+                };
+                if p.mod_path()?.segments() != std::slice::from_ref(&name) {
+                    return None;
+                }
+                let resolver = resolver_for_scope(db, self.owner, scopes.scope_for(id));
+                let ResolveValueResult::ValueNs(ValueNs::LocalBinding(b)) =
+                    resolver.resolve_path_in_value_ns(db, p, body.expr_path_hygiene(id))?
+                else {
+                    return None;
+                };
+                map.patterns_for_binding(b)
+                    .iter()
+                    .filter_map(|&id| map.pat_syntax(id).ok())
+                    .any(|p| {
+                        let n = p.value.to_node(&p.file_id.parse_or_expand(db));
+                        let r = InFile::new(p.file_id, n.syntax())
+                            .original_file_range_with_macro_call_input(db);
+                        r.file_id == self.file.original_file_respecting_includes(db)
+                            && call.contains_range(r.range)
+                    })
+                    .then_some(range)
+            })
+            .and_then(|r| self.positions.source(r))
     }
 
     pub fn names_at(
@@ -347,7 +376,10 @@ impl Scope {
         let mut seen = std::collections::HashSet::new();
         let name = Name::new_root("");
         for scope in ranges
-            .map(|r| self.context(r, &name).and_then(|(s, _)| s))
+            .map(|r| {
+                self.context(self.positions.model(r), &name)
+                    .and_then(|(s, _)| s)
+            })
             .filter(|s| seen.insert(*s))
         {
             let db: &Db = &self.db;
@@ -361,6 +393,7 @@ impl Scope {
     }
 
     pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
+        let range = self.positions.model(range);
         self.observe(range, name, true);
         let db: &Db = &self.db;
         let Some((scope, _)) = self.context(range, &Name::new_root(name)) else {
@@ -376,6 +409,10 @@ impl Scope {
                 if let Some(origin) = file.original_call_node(db)
                     && Some(origin.file_id) == self.file.file_id()
                 {
+                    let Some(origin_range) = self.positions.source(origin.value.text_range())
+                    else {
+                        continue;
+                    };
                     found.extend(
                         file.parse_or_expand(db)
                             .children()
@@ -390,7 +427,7 @@ impl Scope {
                             })
                             .flat_map(|u| u.syntax().descendants().filter_map(ast::UseTree::cast))
                             .filter(|t| t.use_tree_list().is_none())
-                            .map(|t| (origin.value.text_range(), t)),
+                            .map(|t| (origin_range, t)),
                     );
                 }
             }
@@ -427,15 +464,21 @@ impl Scope {
         let scope = Self::new(source, caller)?.ok_or_else(|| {
             format!("cannot resolve `{name}` in the enclosing function after macro expansion")
         })?;
+        let original_at = at;
+        let at = scope.positions.model(at);
+        let helper = scope.positions.model(helper);
         scope.observe(at, name, false);
         let db: &Db = &scope.db;
         let (_, map) = Body::with_source_map(db, scope.owner);
         let file = scope.file;
         let mut macros = super::Macros::default();
         for site in calls {
+            let call = ast::MacroCall::cast(site.node.clone()).unwrap();
             let mut pending = vec![InFile::new(
                 file,
-                ast::MacroCall::cast(site.node.clone()).unwrap(),
+                scope
+                    .source_call(&call)
+                    .ok_or("missing block macro in source model")?,
             )];
             while let Some(call) = pending.pop() {
                 if let Some(id) = map.expansion(call.as_ref()) {
@@ -471,12 +514,10 @@ impl Scope {
                 .find_map(|&p| map.pat_syntax(p).ok())
                 .ok_or("macro binding has no source position")?;
             let tree = pat.value.to_node(&pat.file_id.parse_or_expand(db));
-            return Ok(Some((
-                "binding",
-                InFile::new(pat.file_id, tree.syntax())
-                    .original_file_range_with_macro_call_input(db)
-                    .range,
-            )));
+            let range = InFile::new(pat.file_id, tree.syntax())
+                .original_file_range_with_macro_call_input(db)
+                .range;
+            return Ok(scope.positions.source(range).map(|r| ("binding", r)));
         }
         if let ValueNs::FunctionId(f) = resolved {
             let src = f.lookup(db).source(db);
@@ -492,7 +533,7 @@ impl Scope {
         if let Some(Reference {
             import: Some(tree),
             expansion,
-        }) = scope.reference(at, name, Namespace::Value)
+        }) = scope.reference(original_at, name, Namespace::Value)
         {
             return Ok(Some((
                 "import",
@@ -515,10 +556,18 @@ impl Scope {
             .file_id
             .original_call_node(db)
             .map_or_else(|| decl.value.text_range(), |s| s.value.text_range());
-        Ok(Some(("declaration", range)))
+        let range = if decl.file_id.original_file_respecting_includes(db)
+            == scope.file.original_file_respecting_includes(db)
+        {
+            scope.positions.source(range)
+        } else {
+            Some(range)
+        };
+        Ok(range.map(|r| ("declaration", r)))
     }
 
     pub fn reference(&self, at: TextRange, name: &str, namespace: Namespace) -> Option<Reference> {
+        let at = self.positions.model(at);
         self.observe(at, name, false);
         let db: &Db = &self.db;
         let name = Name::new_root(name.trim_start_matches("r#"));
@@ -584,7 +633,7 @@ impl Scope {
         let original = |file: hir_expand::HirFileId| {
             file.original_call_node(db)
                 .filter(|n| Some(n.file_id) == self.file.file_id())
-                .map(|n| n.value.text_range())
+                .and_then(|n| self.positions.source(n.value.text_range()))
         };
         if let Some(import) = import {
             let (u, i) = match import {
@@ -595,8 +644,15 @@ impl Scope {
             if Some(src.file_id.original_file(db)) != self.file.file_id() {
                 return None;
             }
+            let mut tree = src.value[i].clone();
+            if !self.positions.is_empty() && src.file_id.file_id() == self.file.file_id() {
+                tree = at_range(
+                    &self.original,
+                    self.positions.source(tree.syntax().text_range())?,
+                )?;
+            }
             return Some(Reference {
-                import: Some(src.value[i].clone()),
+                import: Some(tree),
                 expansion: original(src.file_id),
             });
         }
