@@ -23,6 +23,7 @@ format = { package = "ra-ap-rustc_parse_format", version = "=0.180.0" }
 hir = { package = "ra_ap_hir", version = "=0.0.369" }
 hir-def = { package = "ra_ap_hir_def", version = "=0.0.369" }
 hir-expand = { package = "ra_ap_hir_expand", version = "=0.0.369" }
+hir-ty = { package = "ra_ap_hir_ty", version = "=0.0.369" }
 mbe = { package = "ra_ap_mbe", version = "=0.0.369" }
 parser = { package = "ra_ap_parser", version = "=0.0.369" }
 ra_ap_syntax = "=0.0.369"

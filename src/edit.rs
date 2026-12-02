@@ -670,7 +670,6 @@ impl Selected<'_> {
         {
             let mut site = self.location.at(call.syntax().clone());
             site.declaration = self.location.receiver_of.clone();
-            let owner = resolve::method::qualifier(self.source, &site, &call)?;
             let dot = call.dot_token().ok_or("method call has no dot")?;
             let suffix = call
                 .syntax()
@@ -679,7 +678,8 @@ impl Selected<'_> {
                 .skip(1)
                 .map(|e| e.to_string())
                 .collect::<String>();
-            let target = fragment::expression(&format!("{owner}::{suffix}"), self.source.edition)?;
+            let text = resolve::method::associated_call(self.source, &site, &call, &suffix)?;
+            let target = fragment::expression(&text, self.source.edition)?;
             return self.edit(|editor, _, _| {
                 replace_expression(editor, call.syntax(), target);
                 Ok(())
@@ -756,6 +756,9 @@ impl Selected<'_> {
         if self.location.symbol.is_some() {
             return crate::symbol::redirect(self, target);
         }
+        if ast::UseTree::can_cast(self.location.node.kind()) {
+            return self.redirect_imports(std::iter::once(target), false);
+        }
         if ast::RecordExprField::can_cast(self.location.node.kind()) {
             fragment::path(target, self.source.edition)?;
             return self.set_value(target);
@@ -830,46 +833,65 @@ impl Selected<'_> {
                     call.path().ok_or("macro has no path")?.syntax(),
                     path.syntax(),
                 );
-            } else if let Some(tree) = ast::UseTree::cast(node.clone()) {
-                let original = node
-                    .ancestors()
-                    .find_map(ast::Use::cast)
-                    .ok_or("import has no use declaration")?;
-                let suffix = if let Some(list) = tree.use_tree_list() {
-                    format!("::{}", list.syntax())
-                } else if tree.star_token().is_some() {
-                    "::*".to_owned()
-                } else {
-                    String::new()
-                };
-                let alias = tree
-                    .rename()
-                    .map(|rename| format!(" {}", rename.syntax()))
-                    .unwrap_or_default();
-                let root =
-                    fragment::file(&format!("use {}{suffix}{alias};", path.syntax()), edition)?;
+            } else {
+                return Err("selected object has no redirectable path".into());
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn redirect_imports<'b>(
+        self,
+        targets: impl Iterator<Item = &'b str>,
+        preserve_name: bool,
+    ) -> Result<()> {
+        self.edit(|editor, node, edition| {
+            let tree = ast::UseTree::cast(node.clone()).ok_or("expected an import")?;
+            let original = node
+                .ancestors()
+                .find_map(ast::Use::cast)
+                .ok_or("import has no use declaration")?;
+            let suffix = if let Some(list) = tree.use_tree_list() {
+                format!("::{list}")
+            } else if tree.star_token().is_some() {
+                "::*".into()
+            } else {
+                String::new()
+            };
+            let original_path = resolve::import_path(&tree);
+            let name = original_path.rsplit("::").next().unwrap_or(&original_path);
+            let branch = import_branch(&tree)?;
+            let indentation = ast::edit::IndentLevel::from_node(original.syntax());
+            let mut replacements = Vec::new();
+            for target in targets {
+                let path = fragment::path(target, edition)?;
+                let target_name = target.trim_end_matches("::self").rsplit("::").next();
+                let alias = tree.rename().map(|r| format!(" {r}")).unwrap_or_else(|| {
+                    if preserve_name && target_name != Some(name) {
+                        format!(" as {name}")
+                    } else {
+                        String::new()
+                    }
+                });
+                let root = fragment::file(&format!("use {path}{suffix}{alias};"), edition)?;
                 let new = fragment::one::<ast::Use>(&root)?
                     .use_tree()
                     .ok_or("replacement import has no tree")?;
-                let (replacement, import) = SyntaxEditor::with_ast_node(&original);
-                replacement.replace(
-                    import.use_tree().ok_or("import has no tree")?.syntax(),
+                let (e, u) = SyntaxEditor::with_ast_node(&original);
+                e.replace(
+                    u.use_tree().ok_or("import has no tree")?.syntax(),
                     new.syntax(),
                 );
-                let replacement = replacement.finish().new_root().clone();
-                let branch = import_branch(&tree)?;
-                if let Some(branch) = ast::UseTree::cast(branch.clone()) {
-                    branch.remove(editor);
-                    let indentation = ast::edit::IndentLevel::from_node(original.syntax());
-                    editor.insert_all(
-                        Position::after(original.syntax()),
-                        vec![whitespace(&format!("\n{indentation}")), replacement.into()],
-                    );
-                } else {
-                    editor.replace(branch, replacement);
+                if !replacements.is_empty() || ast::UseTree::can_cast(branch.kind()) {
+                    replacements.push(whitespace(&format!("\n{indentation}")));
                 }
+                replacements.push(e.finish().new_root().clone().into());
+            }
+            if let Some(branch) = ast::UseTree::cast(branch.clone()) {
+                branch.remove(editor);
+                editor.insert_all(Position::after(original.syntax()), replacements);
             } else {
-                return Err("selected object has no redirectable path".into());
+                editor.replace_with_many(branch, replacements);
             }
             Ok(())
         })
@@ -1483,10 +1505,9 @@ fn check_extraction_call(
         .map(|(_, d)| d)
         .collect::<Vec<_>>();
     if let Some(call) = ast::MethodCallExpr::cast(site.node.clone()) {
-        if let Some(method) =
-            resolve::method::resolve(&defs, site, std::iter::empty(), &call, name.text(), None)?
-            && !method.matches(&site.at(helper.syntax().clone()), None, name.text())
-            && let Some(decl) = method.declaration
+        if let Some(decl) =
+            crate::expand::CallGraph::for_source(source, site)?.and_then(|g| g.callable(site))
+            && !decl.same(&site.at(helper.syntax().clone()))
         {
             return Err(format!(
                 "`{call}` calls `{}` instead of the extracted method `{name}`",

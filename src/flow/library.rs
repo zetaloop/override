@@ -8,7 +8,7 @@ use crate::{
     source::Location,
 };
 
-pub(super) struct Library {
+pub(crate) struct Library {
     pub path: String,
     pub import: Option<String>,
 }

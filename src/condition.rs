@@ -147,6 +147,56 @@ pub(crate) fn has_attribute(
         })
 }
 
+type Terms = BTreeMap<String, bool>;
+
+pub(crate) fn guard<'a>(rows: impl Iterator<Item = (&'a Terms, bool)>) -> Option<String> {
+    let (yes, no): (Vec<_>, Vec<_>) = rows.partition(|(_, v)| *v);
+    if no.is_empty() {
+        return Some(String::new());
+    }
+    let disjoint = |term: &Terms| {
+        no.iter()
+            .all(|(a, _)| term.iter().any(|(k, v)| a.get(k).is_some_and(|w| w != v)))
+    };
+    let mut terms = Vec::<Terms>::new();
+    for (a, _) in yes {
+        let mut term = a.clone();
+        if !disjoint(&term) {
+            return None;
+        }
+        for (k, &v) in a {
+            term.remove(k);
+            if !disjoint(&term) {
+                term.insert(k.clone(), v);
+            }
+        }
+        if !terms.contains(&term) {
+            terms.push(term)
+        }
+    }
+    fn join(op: &str, mut strings: Vec<String>) -> String {
+        if strings.len() == 1 {
+            strings.pop().unwrap()
+        } else {
+            format!("{op}({})", strings.join(", "))
+        }
+    }
+    Some(join(
+        "any",
+        terms
+            .into_iter()
+            .map(|t| {
+                join(
+                    "all",
+                    t.into_iter()
+                        .map(|(a, v)| if v { a } else { format!("not({a})") })
+                        .collect(),
+                )
+            })
+            .collect(),
+    ))
+}
+
 type Key = (String, String);
 pub(crate) type Facts = BTreeMap<Key, bool>;
 

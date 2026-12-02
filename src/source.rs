@@ -112,6 +112,80 @@ impl Source {
             .find_map(|(token, target)| (token.text_range() == range).then_some(target))
     }
 
+    pub(crate) fn call_model(
+        &self,
+        at: &Location,
+        replacement: Option<&str>,
+    ) -> Result<Option<Location>> {
+        self.model(at, replacement, |g, loc| g.callable(loc))
+    }
+
+    pub(crate) fn model(
+        &self,
+        at: &Location,
+        replacement: Option<&str>,
+        query: impl FnOnce(&crate::expand::CallGraph, &Location) -> Option<Location>,
+    ) -> Result<Option<Location>> {
+        let mut text = self.to_string().into_bytes();
+        let mut offset = TextSize::default();
+        for frame in &at.parents {
+            let tree = frame.tree.syntax().text_range();
+            let call = frame
+                .tree
+                .syntax()
+                .parent()
+                .and_then(ast::MacroCall::cast)
+                .ok_or("macro input has no enclosing call")?;
+            let header = TextRange::new(call.syntax().text_range().start(), tree.start()) + offset;
+            // Macro input may spell a Rust call even when its expansion is only text.
+            for b in &mut text[std::ops::Range::<usize>::from(header)] {
+                if !matches!(*b, b'\n' | b'\r') {
+                    *b = b' ';
+                }
+            }
+            offset += tree.start() + TextSize::from(u32::from(!frame.delimited));
+        }
+        let mut text = String::from_utf8(text)?;
+        let range = at.range();
+        let end = if let Some(expr) = replacement {
+            text.replace_range(std::ops::Range::<usize>::from(range), expr);
+            range.start() + TextSize::of(expr)
+        } else {
+            range.end()
+        };
+        let mut model = self.clone();
+        model.root = ra_ap_syntax::SourceFile::parse(&text, at.edition).syntax_node();
+        let actual = TextRange::new(range.start(), end);
+        let Some(call) = model.root.covering_element(actual).ancestors().find(|n| {
+            n.text_range() == actual
+                && (n.kind() == at.node.kind()
+                    || replacement.is_some() && ast::CallExpr::can_cast(n.kind()))
+        }) else {
+            return Ok(None);
+        };
+        let site = at.at(call);
+        let Some(d) =
+            crate::expand::CallGraph::for_source(&model, &site)?.and_then(|g| query(&g, &site))
+        else {
+            return Ok(None);
+        };
+        if d.file_root() != &model.root {
+            return Ok(Some(d));
+        }
+        let r = d.range();
+        let r = if r.start() >= end {
+            r - end + range.end()
+        } else {
+            r
+        };
+        let n = self
+            .root
+            .covering_element(r)
+            .ancestors()
+            .find(|n| n.kind() == d.node.kind() && n.text_range() == r);
+        Ok(n.map(|n| at.at(n)))
+    }
+
     fn finish(
         &self,
         editor: SyntaxEditor,

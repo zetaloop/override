@@ -1,3 +1,5 @@
+mod imports;
+
 use super::*;
 use crate::condition::Case;
 use ra_ap_syntax::SyntaxNode;
@@ -124,7 +126,7 @@ pub(crate) struct CallGraph {
     pub(in super::super) scope: Scope,
     crates: Vec<base_db::Crate>,
     caller: base_db::EditionedFileId,
-    modules: std::collections::HashMap<FileId, String>,
+    files: std::collections::HashMap<FileId, (String, SyntaxNode)>,
 }
 
 impl CallGraph {
@@ -257,11 +259,19 @@ impl CallGraph {
                 if let Some(call) = super::in_source::<ast::MethodCallExpr>(&sema, &tree, range) {
                     hir::ModuleDef::from(sema.resolve_method_call(&call)?)
                 } else if let Some(call) = super::in_source::<ast::CallExpr>(&sema, &tree, range) {
-                    match sema.resolve_expr_as_callable(&call.expr()?)?.kind() {
-                        hir::CallableKind::Function(f) => f.into(),
-                        hir::CallableKind::TupleStruct(s) => s.into(),
-                        hir::CallableKind::TupleEnumVariant(v) => v.into(),
-                        _ => return None,
+                    let expr = call.expr()?;
+                    if let ast::Expr::PathExpr(p) = &expr
+                        && let Some(hir::PathResolution::Def(d @ hir::ModuleDef::Function(_))) =
+                            sema.resolve_path(&p.path()?)
+                    {
+                        d
+                    } else {
+                        match sema.resolve_expr_as_callable(&expr)?.kind() {
+                            hir::CallableKind::Function(f) => f.into(),
+                            hir::CallableKind::TupleStruct(s) => s.into(),
+                            hir::CallableKind::TupleEnumVariant(v) => v.into(),
+                            _ => return None,
+                        }
                     }
                 } else {
                     let pat = super::in_source::<ast::TupleStructPat>(&sema, &tree, range)?;
@@ -311,7 +321,10 @@ impl CallGraph {
         }
     }
 
-    pub(crate) fn receiver(&self, at: &Location) -> Option<String> {
+    pub(crate) fn qualifier(&self, at: &Location) -> Option<String> {
+        use hir::{HirDisplay, db::HirDatabase};
+        use hir_def::{ItemContainerId, hir::generics::GenericParams};
+        use hir_ty::{InferenceResult, next_solver::DbInterner};
         let db: &Db = &self.scope.db;
         self.observe_method(at);
         hir::attach_db(db, || {
@@ -322,12 +335,116 @@ impl CallGraph {
                 &tree,
                 self.scope.positions.model(at.range()),
             )?;
-            let expr = call.receiver()?;
-            let ty = sema.type_of_expr(&expr)?.original.strip_references();
-            if ty.contains_unknown() {
-                return None;
+            let owner = self.scope.owner?;
+            let (_, map) = Body::with_source_map(db, owner);
+            let expr = map
+                .node_expr(InFile::new(
+                    sema.hir_file_for(call.syntax()),
+                    &ast::Expr::MethodCallExpr(call.clone()),
+                ))?
+                .as_expr()?;
+            let (f, args) = InferenceResult::of(db, owner).method_resolution(expr)?;
+            let scope = sema.scope(call.syntax())?;
+            let module = scope.module();
+            let write = |ty: hir_ty::next_solver::Ty<'_>| {
+                use ast::HasGenericArgs;
+                let text = ty.display_source_code(db, module.into(), false).ok()?;
+                let Some((adt, _)) = ty.as_adt() else {
+                    return Some(text);
+                };
+                let def = hir::ModuleDef::Adt(adt.into());
+                let ast::Type::PathType(path) = crate::fragment::ty(&text, at.edition).ok()? else {
+                    return None;
+                };
+                let path = path.path()?;
+                if scope.speculative_resolve(&path) == Some(hir::PathResolution::Def(def)) {
+                    return Some(text);
+                }
+                let full = module.find_use_path(
+                    db,
+                    def,
+                    hir::PrefixKind::ByCrate,
+                    super::render::config(db, module.into()),
+                )?;
+                let args = path
+                    .segment()?
+                    .generic_arg_list()
+                    .map(|l| l.to_string())
+                    .unwrap_or_default();
+                Some(format!("{}{args}", full.display(db, at.edition)))
+            };
+            match f.lookup(db).container {
+                ItemContainerId::ImplId(i) => {
+                    let ty = db
+                        .impl_self_ty(i)
+                        .instantiate(DbInterner::new_with(db, module.krate(db).base()), args)
+                        .skip_norm_wip();
+                    Some(format!("<{}>", write(ty)?))
+                }
+                ItemContainerId::TraitId(t) => {
+                    let path = module.find_use_path(
+                        db,
+                        hir::ModuleDef::Trait(t.into()),
+                        hir::PrefixKind::ByCrate,
+                        super::render::config(db, module.into()),
+                    )?;
+                    let path = path.display(db, at.edition);
+                    let mut values =
+                        args.iter()
+                            .take(GenericParams::of(db, t.into()).len())
+                            .map(|a| {
+                                if let Some(t) = a.ty() {
+                                    write(t)
+                                } else {
+                                    a.display_source_code(db, module.into(), false).ok()
+                                }
+                            });
+                    let owner = values.next()??;
+                    let receiver = sema
+                        .type_of_expr(&call.receiver()?)?
+                        .original
+                        .strip_references();
+                    let trait_ = hir::Trait::from(t);
+                    for i in hir::Impl::all_for_type(db, receiver.clone()) {
+                        if i.trait_(db) == Some(trait_)
+                            && let Some(src) = sema.source(i)
+                            && let Some(unit) = self
+                                .crates
+                                .iter()
+                                .position(|&k| k == i.module(db).krate(db).base())
+                        {
+                            for n in src.value.syntax().ancestors() {
+                                self.world.active(&self.inventory[unit].owner, &n);
+                            }
+                        }
+                    }
+                    let member = Name::new_root(crate::resolve::ident(call.name_ref()?.text()));
+                    let mut items = Vec::new();
+                    receiver.iterate_path_candidates(
+                        db,
+                        &scope,
+                        &scope.visible_traits().0,
+                        Some(&member),
+                        |i| {
+                            if !items.contains(&i) {
+                                items.push(i);
+                            }
+                            None::<()>
+                        },
+                    );
+                    if matches!(items.as_slice(),[i] if i.as_function().is_some_and(|m|m==hir::Function::from(f)))
+                    {
+                        return Some(format!("<{owner}>"));
+                    }
+                    let args = values.collect::<Option<Vec<_>>>()?;
+                    Some(if args.is_empty() {
+                        format!("<{owner} as {path}>")
+                    } else {
+                        format!("<{owner} as {path}<{}>>", args.join(", "))
+                    })
+                }
+                _ => None,
             }
-            super::render::ty(db, sema.scope(expr.syntax())?.module().into(), &ty)
         })
     }
 
@@ -338,6 +455,7 @@ impl CallGraph {
         at: &Location,
     ) -> Option<Location> {
         let src = match def {
+            hir::ModuleDef::Module(m) => m.declaration_source(sema.db)?.map(|m| m.syntax().clone()),
             hir::ModuleDef::Function(f) => sema.source(f)?.map(|f| f.syntax().clone()),
             hir::ModuleDef::Adt(a) => sema.source(a)?.map(|a| a.syntax().clone()),
             hir::ModuleDef::EnumVariant(v) => sema.source(v)?.map(|v| v.syntax().clone()),
@@ -348,38 +466,82 @@ impl CallGraph {
             hir::ModuleDef::Macro(m) => sema.source(m)?.map(|m| m.syntax().clone()),
             _ => return None,
         };
-        let db = sema.db;
+        self.source_location(src, def.module(sema.db)?.krate(sema.db), at)
+    }
+
+    fn source_location(
+        &self,
+        src: InFile<SyntaxNode>,
+        krate: hir::Crate,
+        at: &Location,
+    ) -> Option<Location> {
+        let db: &Db = &self.scope.db;
         let id = src.file_id.original_file(db);
-        let module = def.module(db)?;
-        let krate = base_db::Crate::from(module.krate(db));
+        let krate = base_db::Crate::from(krate);
         let i = self.crates.iter().position(|&c| c == krate)?;
-        let root = sema.parse_or_expand(src.file_id);
-        let mut loc = if id == self.caller && src.file_id.file_id().is_some() {
-            let r = self.scope.positions.source(src.value.text_range())?;
-            let original = at.file_root();
-            let node = original
+        let original = src.file_id.file_id().and_then(|_| {
+            if id == self.caller
+                && let Some(r) = self.scope.positions.source(src.value.text_range())
+            {
+                Some((at.file_root(), r))
+            } else {
+                let (_, root) = self.files.get(&id.file_id(db))?;
+                Some((root, src.value.text_range()))
+            }
+        });
+        let mut loc = if let Some((root, r)) = original {
+            let n = root
                 .covering_element(r)
                 .ancestors()
                 .find(|n| n.kind() == src.value.kind() && n.text_range() == r)?;
-            at.at(node)
+            if root == at.file_root() {
+                at.at(n)
+            } else {
+                Location::root(root.clone(), krate.data(db).edition).at(n)
+            }
         } else {
-            Location::root(root, krate.data(db).edition).at(src.value)
+            Location::root(src.file_id.parse_or_expand(db), krate.data(db).edition).at(src.value)
         };
         loc.krate.clone_from(&self.inventory[i].owner);
         loc.module = self
-            .modules
+            .files
             .get(&id.file_id(db))
-            .cloned()
+            .map(|(m, _)| m.clone())
             .unwrap_or_default();
         loc.world = Some(self.world.clone());
         Some(loc)
     }
 
+    fn resolved(
+        &self,
+        sema: &hir::Semantics<'_, Db>,
+        resolution: hir::PathResolution<'_>,
+        at: &Location,
+    ) -> Option<Location> {
+        use hir::PathResolution as R;
+        let db = sema.db;
+        let src = match resolution {
+            R::Def(d) => return self.definition(sema, d, at),
+            R::SelfType(i) => return self.definition(sema, i.self_ty(db).as_adt()?.into(), at),
+            R::Local(l) => l.primary_source(db).source.map(|s| s.syntax().clone()),
+            R::ConstParam(p) => sema.source(p.merge())?.map(|s| s.syntax().clone()),
+            R::TypeParam(p) => sema.source(p.merge())?.map(|s| s.syntax().clone()),
+            _ => return None,
+        };
+        self.source_location(src, self.crates[0].into(), at)
+    }
+
     pub(crate) fn symbol(&self, at: &Location, name: &str) -> Option<Location> {
+        let defs = self.symbols(at, name);
+        let [d] = defs.as_slice() else { return None };
+        Some(d.clone())
+    }
+
+    pub(crate) fn symbols(&self, at: &Location, name: &str) -> Vec<Location> {
         let db: &Db = &self.scope.db;
-        let path = crate::fragment::path(name, at.edition).ok()?;
         self.observe(0, name, at, None);
         hir::attach_db(db, || {
+            let path = crate::fragment::path(name, at.edition).ok()?;
             let sema = hir::Semantics::new(db);
             let tree = sema.parse_or_expand(self.scope.file);
             let range = self.scope.positions.model(at.range());
@@ -390,76 +552,147 @@ impl CallGraph {
                 .ancestors()
                 .next()?;
             let scope = sema.scope(&n)?;
-            let def = if let Some(hir::PathResolution::Def(d)) = scope.speculative_resolve(&path) {
-                d
-            } else {
-                let parent = path.qualifier()?;
-                self.observe(
-                    0,
-                    &crate::resolve::path_name(&parent),
-                    at,
-                    Some(Namespace::Type),
-                );
-                let hir::PathResolution::Def(owner) = scope.speculative_resolve(&parent)? else {
-                    return None;
-                };
-                let name =
-                    Name::new_root(crate::resolve::ident(path.segment()?.name_ref()?.text()));
-                let items = match owner {
-                    hir::ModuleDef::Adt(a) => {
-                        let mut found = Vec::new();
-                        a.ty(db).iterate_path_candidates(
-                            db,
-                            &scope,
-                            &scope.visible_traits().0,
-                            Some(&name),
-                            |it| {
-                                if !found.contains(&it) {
-                                    found.push(it);
-                                }
-                                None::<()>
-                            },
-                        );
-                        found
-                    }
-                    hir::ModuleDef::Trait(t) => t
-                        .items(db)
-                        .into_iter()
-                        .filter(|i| i.name(db).as_ref() == Some(&name))
-                        .collect(),
-                    _ => return None,
-                };
-                let [item] = items.as_slice() else {
-                    return None;
-                };
-                (*item).into()
+            let mut defs = Vec::new();
+            let direct = scope.speculative_resolve(&path);
+            if let Some(d) = direct.and_then(|d| self.resolved(&sema, d, at)) {
+                defs.push(d);
+            }
+            let m = ModPath::from_src(db, path.clone(), &mut |_| {
+                span::SyntaxContext::root(at.edition)
+            })?;
+            for i in scope.resolve_mod_path(&m) {
+                if matches!(
+                    (direct, i),
+                    (
+                        Some(hir::PathResolution::Local(_) | hir::PathResolution::ConstParam(_)),
+                        hir::ItemInNs::Values(_)
+                    ) | (
+                        Some(hir::PathResolution::TypeParam(_)),
+                        hir::ItemInNs::Types(_)
+                    )
+                ) {
+                    continue;
+                }
+                if let Some(d) = self.definition(&sema, i.into_module_def(), at)
+                    && !defs.iter().any(|v| v == &d)
+                {
+                    defs.push(d);
+                }
+            }
+            if !defs.is_empty() {
+                return Some(defs);
+            }
+            let parent = path.qualifier()?;
+            self.observe(
+                0,
+                &crate::resolve::path_name(&parent),
+                at,
+                Some(Namespace::Type),
+            );
+            let hir::PathResolution::Def(owner) = scope.speculative_resolve(&parent)? else {
+                return None;
             };
-            self.definition(&sema, def, at)
+            let name = Name::new_root(crate::resolve::ident(path.segment()?.name_ref()?.text()));
+            let items = match owner {
+                hir::ModuleDef::Adt(a) => {
+                    let mut found = Vec::new();
+                    a.ty(db).iterate_path_candidates(
+                        db,
+                        &scope,
+                        &scope.visible_traits().0,
+                        Some(&name),
+                        |it| {
+                            if !found.contains(&it) {
+                                found.push(it);
+                            }
+                            None::<()>
+                        },
+                    );
+                    found
+                }
+                hir::ModuleDef::Trait(t) => t
+                    .items(db)
+                    .into_iter()
+                    .filter(|i| i.name(db).as_ref() == Some(&name))
+                    .collect(),
+                _ => return None,
+            };
+            Some(
+                items
+                    .into_iter()
+                    .filter_map(|i| self.definition(&sema, i.into(), at))
+                    .collect(),
+            )
         })
+        .unwrap_or_default()
     }
 
-    pub(crate) fn path_target(
-        &self,
-        at: &Location,
-        path: &ast::Path,
-        target: &Location,
-    ) -> Option<bool> {
+    pub(crate) fn path_declaration(&self, at: &Location) -> Option<Location> {
         let db: &Db = &self.scope.db;
         hir::attach_db(db, || {
             let sema = hir::Semantics::new(db);
             let tree = sema.parse_or_expand(self.scope.file);
-            let p = super::in_source(
-                &sema,
-                &tree,
-                self.scope
-                    .positions
-                    .model(at.at(path.syntax().clone()).range()),
-            )?;
-            let hir::PathResolution::Def(def) = sema.resolve_path(&p)? else {
-                return Some(false);
+            let p = super::in_source(&sema, &tree, self.scope.positions.model(at.range()))?;
+            self.resolved(&sema, sema.resolve_path(&p)?, at)
+        })
+    }
+
+    pub(crate) fn symbol_reference(
+        &self,
+        at: &Location,
+        target: &Location,
+    ) -> Option<(bool, Option<ast::UseTree>)> {
+        use hir_def::resolver::HasResolver;
+        let db: &Db = &self.scope.db;
+        let name = if let Some(p) = ast::Path::cast(at.node.clone()) {
+            crate::resolve::path_name(&p)
+        } else {
+            ast::IdentPat::cast(at.node.clone())?.name()?.to_string()
+        };
+        let ns = ast::Path::cast(at.node.clone()).and_then(|p| crate::symbol::path_namespace(&p));
+        self.observe(0, &name, at, ns);
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(self.scope.file);
+            let range = self.scope.positions.model(at.range());
+            let same = |d: Location| {
+                d.krate == target.krate && d.module == target.module && d.same(target)
             };
-            let d = self.definition(&sema, def, at)?;
-            Some(d.krate == target.krate && d.module == target.module && d.same(target))
+            let mod_path = |p: ast::Path| {
+                ModPath::from_src(db, p, &mut |_| span::SyntaxContext::root(at.edition))
+            };
+            let items = |node: &SyntaxNode, path: &ModPath| {
+                let module = hir_def::ModuleId::from(sema.scope(node)?.module());
+                Some(module.resolver(db).resolve_module_path_in_items(db, path))
+            };
+            if ast::IdentPat::can_cast(at.node.kind()) {
+                let p = super::in_source(&sema, &tree, range)?;
+                let hit = sema
+                    .resolve_bind_pat_to_const(&p)
+                    .and_then(|d| self.definition(&sema, d, at))
+                    .is_some_and(same);
+                return Some((hit, None));
+            }
+            let p = super::in_source::<ast::Path>(&sema, &tree, range)?;
+            let d = sema.resolve_path(&p)?;
+            if !self.resolved(&sema, d, at).is_some_and(same) {
+                return Some((false, None));
+            }
+            let route = || {
+                let hir::PathResolution::Def(d) = d else {
+                    return None;
+                };
+                let (_, import) = items(p.syntax(), &mod_path(p.clone())?)?
+                    .iter_items()
+                    .find(|(i, _)| hir::ItemInNs::from(*i).into_module_def() == d)?;
+                let import = import?.import_or_glob()?;
+                if !matches!(import, ImportOrGlob::Import(_)) {
+                    return None;
+                }
+                let r = self.scope.import_reference(import)?;
+                r.expansion.is_none().then_some(r.import)?
+            };
+            Some((true, route()))
         })
     }
 
@@ -591,7 +824,7 @@ impl CallGraph {
         let mut graph = CrateGraphBuilder::default();
         let mut ids = Vec::new();
         let mut caller_info = None;
-        let mut modules = std::collections::HashMap::new();
+        let mut originals = std::collections::HashMap::new();
         let mut inventory = Vec::new();
         let world = source.world.clone().unwrap_or_default();
         let mut roots_dirty = false;
@@ -628,7 +861,7 @@ impl CallGraph {
                 let registered = root.is_some();
                 let mut loaded = std::collections::HashSet::new();
                 let mut dirty_texts = Vec::new();
-                let mut register = |p: &VfsPath, text: std::rc::Rc<str>, module: Option<&str>| {
+                let mut register = |p: &VfsPath, text: std::rc::Rc<str>, input: Option<&File>| {
                     if !loaded.insert(p.clone()) {
                         return;
                     }
@@ -650,15 +883,18 @@ impl CallGraph {
                     };
                     unit_fids.push(id);
                     files.insert(id, p.clone());
-                    if let Some(module) = module {
-                        modules.insert(id, module.to_owned());
-                    }
                     let current = idx == 0 && unit.current.as_ref() == Some(p);
+                    if let Some(f) = input {
+                        originals.insert(
+                            id,
+                            (
+                                if current { &source.module } else { &f.module }.clone(),
+                                f.syntax.clone(),
+                            ),
+                        );
+                    }
                     if current {
                         caller_info = Some((id, edition));
-                        if idx == 0 {
-                            modules.insert(id, source.module.clone());
-                        }
                     }
                     if p == &unit.root {
                         root = Some(id);
@@ -669,7 +905,7 @@ impl CallGraph {
                         .text
                         .clone()
                         .unwrap_or_else(|| file.syntax.to_string().into());
-                    register(&file.path, text, Some(&file.module));
+                    register(&file.path, text, Some(file));
                 }
                 if !registered && let Some(files) = library {
                     for &(path, text) in files {
@@ -815,7 +1051,7 @@ impl CallGraph {
             caller,
             inventory,
             world,
-            modules,
+            files: originals,
         })
     }
     pub(crate) fn for_source(source: &Source, site: &Location) -> EditResult<Option<Self>> {
@@ -867,9 +1103,9 @@ impl CallGraph {
         let mut origin = origin.clone();
         if original && origin.module.is_empty() {
             origin.module = self
-                .modules
+                .files
                 .get(&self.caller.file_id(db))
-                .cloned()
+                .map(|(m, _)| m.clone())
                 .unwrap_or_default();
         }
         self.observe(from, &text, &origin, Some(Namespace::Macro));
@@ -920,9 +1156,9 @@ impl CallGraph {
             .at(decl.syntax().clone());
         loc.krate = self.inventory[index].owner.clone();
         loc.module = self
-            .modules
+            .files
             .get(&ast_id.file_id.original_file(db).file_id(db))
-            .cloned()
+            .map(|(m, _)| m.clone())
             .unwrap_or_default();
         if !matches!(loc.krate.as_str(), "core" | "alloc" | "std") {
             loc.world = Some(self.world.clone());

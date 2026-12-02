@@ -21,6 +21,7 @@ format = { package = "override-format", version = "0.7.0" }
 hir = { package = "override-hir", version = "=0.7.0" }
 hir-def = { package = "override-hir-def", version = "0.7.0" }
 hir-expand = { package = "override-hir-expand", version = "0.7.0" }
+hir-ty = { package = "override-hir-ty", version = "0.7.0" }
 mbe = { package = "override-mbe", version = "0.7.0" }
 parser = { package = "override-parser", version = "0.7.0" }
 ra_ap_syntax = { version = "0.7.0", package = "override-syntax" }

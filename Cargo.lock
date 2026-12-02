@@ -513,6 +513,7 @@ dependencies = [
  "override-hir",
  "override-hir-def",
  "override-hir-expand",
+ "override-hir-ty",
  "override-mbe",
  "override-parser",
  "override-span",

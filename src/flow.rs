@@ -14,7 +14,7 @@ mod conditional;
 mod imports;
 mod library;
 mod lifetime;
-pub(crate) use library::module_scope;
+pub(crate) use library::{Library, module_scope};
 
 mod invocation;
 pub(crate) use imports::{Imports, Reference};

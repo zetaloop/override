@@ -612,155 +612,37 @@ pub(crate) fn call_declaration(
         }
         return Ok(*declaration.clone());
     }
-    if location.parents.is_empty()
-        && location.file_root() == &source.root
-        && !ast::MethodCallExpr::cast(location.node.clone())
-            .and_then(|m| m.name_ref())
-            .is_some_and(|n| source.bound(location, n.syntax().text_range()).is_some())
+    let g = crate::expand::CallGraph::for_source(source, location)?;
+    let decl = resolve_call(source, location, g.as_ref())?;
+    if let Some(decl) = decl.filter(|d| kind(d.node.kind())) {
+        return Ok(decl);
+    }
+    if let Some(w) = &source.world {
+        w.sysroot.set(true);
+    }
+    Err(format!(
+        "declaration of `{}` is unavailable; supply its declaration",
+        location.node
+    )
+    .into())
+}
+
+pub(crate) fn resolve_call(
+    source: &Source,
+    at: &Location,
+    graph: Option<&crate::expand::CallGraph>,
+) -> Result<Option<Location>> {
+    if let Some(target) = ast::MethodCallExpr::cast(at.node.clone())
+        .and_then(|m| m.name_ref())
+        .and_then(|n| source.bound(at, n.syntax().text_range()))
     {
-        let graph = crate::expand::CallGraph::for_source(source, location)?;
-        if let Some(decl) = graph
-            .as_ref()
-            .and_then(|g| g.callable(location))
-            .filter(|d| kind(d.node.kind()))
-        {
-            return Ok(decl);
-        }
-        if let Some(w) = &source.world {
-            w.sysroot.set(true);
-        }
+        return target.declaration(source, at);
     }
-    let mut reference = location.clone();
-    let mut name = call_name(&location.node)
-        .or_else(|| {
-            ast::TupleStructPat::cast(location.node.clone())?
-                .path()
-                .map(|p| path_name(&p))
-        })
-        .ok_or("selection requires a named call or constructor")?;
-    let definitions = declarations(source)
-        .into_iter()
-        .map(|(_, at)| at)
-        .collect::<Vec<_>>();
-    if let Some(call) = ast::MethodCallExpr::cast(location.node.clone()) {
-        let member = call.name_ref().ok_or("method call has no name")?;
-        return method::resolve(
-            &definitions,
-            location,
-            std::iter::empty(),
-            &call,
-            member.text(),
-            source.bound(location, member.syntax().text_range()),
-        )?
-        .and_then(|method| method.declaration)
-        .filter(|decl| kind(decl.node.kind()))
-        .ok_or_else(|| {
-            format!("declaration of `{call}` is unavailable; supply its signature").into()
-        });
-    }
-    let wanted = {
-        let mut visited = HashSet::new();
-        'reference: loop {
-            if !visited.insert((reference.node.clone(), name.clone())) {
-                return Err("cyclic callable binding".into());
-            }
-            let head = name.split("::").next().ok_or("empty callable name")?;
-            let namespace = if name == head {
-                Namespace::Value
-            } else {
-                Namespace::Type
-            };
-            let local = symbol::locals(&reference, head, Some(namespace));
-            for ancestor in reference.ancestors() {
-                if let Some((binding, owner)) = &local
-                    && *owner == ancestor
-                {
-                    if namespace == Namespace::Type {
-                        return Err(format!(
-                            "`{name}` depends on a generic type; supply its declaration"
-                        )
-                        .into());
-                    }
-                    let parent = binding.node.parent();
-                    if let Some(declaration) = parent.clone().and_then(ast::LetStmt::cast)
-                        && let Some(ast::Expr::PathExpr(path)) = declaration.initializer()
-                        && let Some(path) = path.path()
-                    {
-                        name = path_name(&path);
-                        reference = binding.at(path.syntax().clone());
-                        continue 'reference;
-                    }
-                    let description =
-                        if parent.is_some_and(|node| ast::Param::can_cast(node.kind())) {
-                            "a callable parameter"
-                        } else {
-                            "a local callable value"
-                        };
-                    return Err(format!("`{name}` is {description}; supply its declaration").into());
-                }
-                if ancestor.kind() == SyntaxKind::STMT_LIST {
-                    let local = ancestor.children().find(|node| {
-                        let namespace = name == head
-                            || matches!(
-                                node.kind(),
-                                SyntaxKind::MODULE
-                                    | SyntaxKind::STRUCT
-                                    | SyntaxKind::ENUM
-                                    | SyntaxKind::UNION
-                                    | SyntaxKind::TRAIT
-                                    | SyntaxKind::TYPE_ALIAS
-                            );
-                        namespace
-                            && ast::Item::can_cast(node.kind())
-                            && node
-                                .children()
-                                .find_map(ast::Name::cast)
-                                .is_some_and(|item| item.text() == head)
-                    });
-                    if let Some(local) = local {
-                        let declaration = reference.at(local);
-                        if name == head {
-                            if kind(declaration.node.kind()) {
-                                return Ok(declaration);
-                            }
-                            return Err(format!(
-                                "`{name}` names a different kind of local declaration"
-                            )
-                            .into());
-                        }
-                        let owner = [declaration.module.clone(), qualified(&declaration)]
-                            .into_iter()
-                            .filter(|part| !part.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("::");
-                        break 'reference vec![format!("{owner}{}", &name[head.len()..])];
-                    }
-                }
-            }
-            break paths(&reference, &name);
-        }
-    };
-    let candidates = definitions
-        .into_iter()
-        .filter_map(|declaration| {
-            if !kind(declaration.node.kind()) {
-                return None;
-            }
-            let full = [declaration.module.clone(), qualified(&declaration)]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("::");
-            wanted
-                .iter()
-                .any(|wanted| full == *wanted || full.strip_prefix("crate::") == Some(wanted))
-                .then_some(declaration)
-        })
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [declaration] => Ok(declaration.clone()),
-        [] => Err(format!("declaration of `{name}` is unavailable; supply its declaration").into()),
-        _ => Err(format!("declaration of `{name}` is ambiguous; specify its impl or trait").into()),
+    let d = graph.and_then(|g| g.callable(at));
+    if d.is_none() && !at.parents.is_empty() {
+        source.call_model(at, None)
+    } else {
+        Ok(d)
     }
 }
 

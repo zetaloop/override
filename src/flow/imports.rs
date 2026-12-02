@@ -248,52 +248,44 @@ impl Imports {
                     Some((self.destination.at(site.syntax().clone()), t))
                 })
                 .collect();
-            match resolve::method::with_imports(
-                definitions,
-                at,
-                parents.clone(),
-                &call,
-                name.text(),
-                explicit,
-                &imports,
-            )? {
-                Some(method) => {
-                    if let Some((b, name)) = method.trait_ {
-                        if let Some((site, tree)) = imports.iter().find(|(_, tree)| {
-                            b.imports.iter().any(|i| &i.leaf.node == tree.syntax())
-                        }) {
-                            self.check_declaration(&call.to_string(), site.range())?;
-                            if self.caller.is_none()
-                                && self.lost(site)
-                                && symbol::in_scope_trait(definitions, &self.destination, &b, &name)
-                                    .is_none()
-                            {
-                                self.import(tree, &name);
-                            }
+            if let Some(target) = explicit {
+                if let Some((b, name)) =
+                    target.trait_import(definitions, at, parents.clone(), &imports)
+                {
+                    if let Some((site, tree)) = imports
+                        .iter()
+                        .find(|(_, tree)| b.imports.iter().any(|i| &i.leaf.node == tree.syntax()))
+                    {
+                        self.check_declaration(&call.to_string(), site.range())?;
+                        if self.caller.is_none()
+                            && self.lost(site)
+                            && symbol::in_scope_trait(definitions, &self.destination, &b, &name)
+                                .is_none()
+                        {
+                            self.import(tree, &name);
                         }
-                        self.binding(&name, Namespace::Type, &b, |dest| {
-                            symbol::in_scope_trait(definitions, dest, &b, &name).is_some()
-                        })?;
                     }
+                    self.binding(&name, Namespace::Type, &b, |dest| {
+                        symbol::in_scope_trait(definitions, dest, &b, &name).is_some()
+                    })?;
                 }
-                None => {
-                    for site in std::iter::once(at).chain(parents) {
-                        if let Some(import) = symbol::method_import(
-                            definitions,
-                            site,
-                            name.text(),
-                            |leaf| {
-                                if self.caller.is_some() {
-                                    self.moved.contains(leaf)
-                                } else {
-                                    self.lost(leaf)
-                                }
-                            },
-                            &self.destination,
-                            &imports,
-                        ) {
-                            return Err(format!("cannot determine whether `{call}` uses `{import}`; supply its declarations or use Source::bind_method").into());
-                        }
+            } else {
+                for site in std::iter::once(at).chain(parents) {
+                    if let Some(import) = symbol::method_import(
+                        definitions,
+                        site,
+                        name.text(),
+                        |leaf| {
+                            if self.caller.is_some() {
+                                self.moved.contains(leaf)
+                            } else {
+                                self.lost(leaf)
+                            }
+                        },
+                        &self.destination,
+                        &imports,
+                    ) {
+                        return Err(format!("cannot determine whether `{call}` uses `{import}`; supply its declarations or use Source::bind_method").into());
                     }
                 }
             }

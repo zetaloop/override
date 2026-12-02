@@ -1,58 +1,9 @@
 use super::{Analysis, Contract, Edit, camel};
 use crate::{Result, Selected, condition::Case, fragment};
 use ra_ap_syntax::{TextRange, ast, ast::HasName};
-use std::collections::BTreeMap;
-
-type Terms = BTreeMap<String, bool>;
 
 fn guard(cases: &[&Analysis], present: impl Fn(&Analysis) -> bool) -> Option<String> {
-    let (yes, no): (Vec<&Analysis>, _) = cases.iter().copied().partition(|a| present(a));
-    if no.is_empty() {
-        return Some(String::new());
-    }
-    let disjoint = |term: &Terms| {
-        no.iter().all(|a| {
-            term.iter()
-                .any(|(k, v)| a.facts.get(k).is_some_and(|w| w != v))
-        })
-    };
-    let mut terms = Vec::<Terms>::new();
-    for a in yes {
-        let mut term = a.facts.clone();
-        if !disjoint(&term) {
-            return None;
-        }
-        for (k, &v) in &a.facts {
-            term.remove(k);
-            if !disjoint(&term) {
-                term.insert(k.clone(), v);
-            }
-        }
-        if !terms.contains(&term) {
-            terms.push(term)
-        }
-    }
-    fn join(op: &str, mut strings: Vec<String>) -> String {
-        if strings.len() == 1 {
-            strings.pop().unwrap()
-        } else {
-            format!("{op}({})", strings.join(", "))
-        }
-    }
-    Some(join(
-        "any",
-        terms
-            .into_iter()
-            .map(|t| {
-                join(
-                    "all",
-                    t.into_iter()
-                        .map(|(a, v)| if v { a } else { format!("not({a})") })
-                        .collect(),
-                )
-            })
-            .collect(),
-    ))
+    crate::condition::guard(cases.iter().map(|&a| (&a.facts, present(a))))
 }
 
 fn attribute(condition: String) -> String {

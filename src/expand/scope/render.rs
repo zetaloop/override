@@ -276,7 +276,7 @@ fn const_path(
     Some(text)
 }
 
-fn config(db: &Db, module: ModuleId) -> FindPathConfig {
+pub(super) fn config(db: &Db, module: ModuleId) -> FindPathConfig {
     FindPathConfig {
         prefer_no_std: super::crate_def_map(db, module.krate(db)).is_no_std(),
         prefer_prelude: false,
