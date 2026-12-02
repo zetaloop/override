@@ -1092,6 +1092,20 @@ pub(crate) fn binding(
 
 pub(crate) fn declaration(source: &Source, scope: &Location) -> Result<Location> {
     let name = scope.symbol.as_deref().ok_or("selection has no symbol")?;
+    if scope.declaration.is_none()
+        && scope.parents.is_empty()
+        && let Some(ref w) = source.world
+    {
+        let at = context(scope);
+        if let Some(g) = crate::expand::CallGraph::for_source(source, &at)?
+            && let Some(d) = g.symbol(&at, name)
+        {
+            return Ok(d);
+        }
+        if name.starts_with("core::") || name.starts_with("std::") {
+            w.sysroot.set(true);
+        }
+    }
     let definitions = resolve::declarations(source)
         .into_iter()
         .map(|(_, location)| location)
@@ -1176,6 +1190,7 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
     let method = ast::Fn::cast(target.node.clone())
         .filter(|f| f.param_list().is_some_and(|p| p.self_param().is_some()))
         .and_then(|f| f.name());
+    let mut graph = None;
     for location in scope.descendants() {
         if !location.available(&location.node) {
             continue;
@@ -1191,7 +1206,18 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
                 continue;
             }
             let bound = source.bound(&location, name.syntax().text_range());
-            let m = resolve::method::resolve(
+            if graph.is_none() && bound.is_none() {
+                graph = crate::expand::CallGraph::for_source(source, &location)?;
+            }
+            let resolved = if bound.is_none() {
+                graph.as_ref().and_then(|g| g.callable(&location))
+            } else {
+                None
+            };
+            let matches = if let Some(d) = &resolved {
+                same(d, target) && d.krate == target.krate
+            } else {
+                resolve::method::resolve(
                 &definitions,
                 &location,
                 std::iter::empty(),
@@ -1203,8 +1229,9 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
                 format!(
                     "cannot resolve `{call}`; supply its declarations or use Source::bind_method"
                 )
-            })?;
-            if !m.matches(target, unresolved, name.text()) {
+            })?.matches(target, unresolved, name.text())
+            };
+            if !matches {
                 continue;
             }
             if replacement.qualifier().is_some() {
@@ -1213,23 +1240,34 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
                     .and_then(|s| s.name_ref())
                     .ok_or("target has no method name")?;
                 let name = segment.text();
-                let wanted = lookup(
-                    &definitions,
-                    &location,
-                    &resolve::path_name(replacement),
-                    Some(Namespace::Value),
-                    &mut HashSet::new(),
-                );
-                let method = resolve::method::resolve(
-                    &definitions,
-                    &location,
-                    std::iter::empty(),
-                    &call,
-                    name,
-                    None,
-                )?;
-                if !matches!(wanted.as_slice(),[binding] if method.is_some_and(|m|m.matches(&binding.declaration,binding.unresolved.as_deref(),name)))
-                {
+                let matched = if bound.is_none() {
+                    graph
+                        .as_ref()
+                        .and_then(|g| g.method_target(&location, replacement))
+                } else {
+                    None
+                };
+                let valid = if let Some(matches) = matched {
+                    matches
+                } else {
+                    let wanted = lookup(
+                        &definitions,
+                        &location,
+                        &resolve::path_name(replacement),
+                        Some(Namespace::Value),
+                        &mut HashSet::new(),
+                    );
+                    let method = resolve::method::resolve(
+                        &definitions,
+                        &location,
+                        std::iter::empty(),
+                        &call,
+                        name,
+                        None,
+                    )?;
+                    matches!(wanted.as_slice(),[binding] if method.is_some_and(|m|m.matches(&binding.declaration,binding.unresolved.as_deref(),name)))
+                };
+                if !valid {
                     return Err(format!("`{call}` cannot call `{replacement}` by method name; use forward for a qualified function").into());
                 }
             }
@@ -1247,20 +1285,32 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
                 None,
                 &mut HashSet::new(),
             );
-            if bindings.iter().any(|binding| {
-                matches_target(
-                    &binding.declaration,
-                    binding.unresolved.as_deref(),
-                    Namespace::Type,
-                ) || matches_target(
-                    &binding.declaration,
-                    binding.unresolved.as_deref(),
-                    Namespace::Value,
-                ) || matches_target(
-                    &binding.declaration,
-                    binding.unresolved.as_deref(),
-                    Namespace::Macro,
-                )
+            let semantic = if !target.krate.is_empty() {
+                if graph.is_none() {
+                    graph = crate::expand::CallGraph::for_source(source, &location)?;
+                }
+                graph
+                    .as_ref()
+                    .and_then(|g| g.path_target(&location, &tree.path()?, target))
+            } else {
+                None
+            };
+            if semantic.unwrap_or_else(|| {
+                bindings.iter().any(|binding| {
+                    matches_target(
+                        &binding.declaration,
+                        binding.unresolved.as_deref(),
+                        Namespace::Type,
+                    ) || matches_target(
+                        &binding.declaration,
+                        binding.unresolved.as_deref(),
+                        Namespace::Value,
+                    ) || matches_target(
+                        &binding.declaration,
+                        binding.unresolved.as_deref(),
+                        Namespace::Macro,
+                    )
+                })
             }) {
                 if bindings.len() != 1 {
                     return Err(format!("import `{tree}` has ambiguous declarations").into());
@@ -1307,13 +1357,26 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
                 )
             })
             .collect::<Vec<_>>();
-        if matches.is_empty() {
+        let semantic = if !target.krate.is_empty() {
+            if graph.is_none() {
+                graph = crate::expand::CallGraph::for_source(source, &location)?;
+            }
+            graph.as_ref().and_then(|g| {
+                g.path_target(&location, &ast::Path::cast(location.node.clone())?, target)
+            })
+        } else {
+            None
+        };
+        if !semantic.unwrap_or(!matches.is_empty()) {
             continue;
         }
         if bindings.len() != 1 {
             return Err(format!("reference `{path}` has ambiguous declarations").into());
         }
-        let binding = matches[0];
+        let Some(binding) = matches.first().copied().or_else(|| bindings.first()) else {
+            result.push(location);
+            continue;
+        };
         let import = binding.imports.iter().find(|route| {
             let import = &route.leaf;
             scope.contains(import)

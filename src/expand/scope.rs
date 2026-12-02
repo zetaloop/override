@@ -128,6 +128,35 @@ fn at_range<N: AstNode>(root: &SyntaxNode, range: TextRange) -> Option<N> {
         .filter(|n| n.syntax().text_range() == range)
 }
 
+fn in_source<N: AstNode>(
+    sema: &hir::Semantics<'_, Db>,
+    root: &SyntaxNode,
+    r: TextRange,
+) -> Option<N> {
+    if let Some(n) = at_range(root, r) {
+        return Some(n);
+    }
+    if !root.text_range().contains_range(r) {
+        return None;
+    }
+    let token = root.token_at_offset(r.start()).right_biased()?;
+    let mut nodes = sema
+        .descend_into_macros_exact(token)
+        .into_iter()
+        .filter_map(|t| {
+            t.parent_ancestors().filter_map(N::cast).find(|n| {
+                sema.original_range_opt(n.syntax())
+                    .is_some_and(|p| p.range == r)
+                    || InFile::new(sema.hir_file_for(n.syntax()), n.syntax())
+                        .original_file_range_with_macro_call_input(sema.db)
+                        .range
+                        == r
+            })
+        });
+    let first = nodes.next()?;
+    nodes.next().is_none().then_some(first)
+}
+
 fn target_type<'db>(
     sema: &hir::Semantics<'db, Db>,
     root: &SyntaxNode,
@@ -704,6 +733,148 @@ impl Scope {
         found
     }
 
+    pub(crate) fn method_import(
+        &self,
+        macros: &super::Macros,
+        view: usize,
+        call: &ast::MethodCallExpr,
+        at: TextRange,
+    ) -> Option<Option<(String, Reference)>> {
+        use hir::AsAssocItem;
+        use hir_def::resolver::HasResolver;
+        let name = call.name_ref()?;
+        let tr = self.in_view(macros, view, call, |sema, c| {
+            Some(
+                sema.resolve_method_call(&c)?
+                    .as_assoc_item(sema.db)?
+                    .container_or_implemented_trait(sema.db),
+            )
+        })?;
+        let Some(tr) = tr else { return Some(None) };
+        let db: &Db = &self.db;
+        let id = hir_def::TraitId::from(tr);
+        let owner = self.owner?;
+        if owner.resolver(db).traits_in_scope(db).contains(&id) {
+            return Some(None);
+        }
+        let scope = self
+            .context(self.positions.model(at), &Name::new_root(name.text()))?
+            .0;
+        let scopes = ExprScopes::of(db, owner);
+        for block in scopes.scope_chain(scope).filter_map(|s| scopes.block(s)) {
+            let map = block_def_map(db, block);
+            let items = &map[map.root_module_id()].scope;
+            let import = items
+                .imports()
+                .find(|&i| items.fully_resolve_import(db, i).take_types() == Some(id.into()))
+                .map(ImportOrGlob::Import)
+                .or_else(|| {
+                    items
+                        .types()
+                        .find(|(_, v)| v.def == id.into())?
+                        .1
+                        .import?
+                        .import_or_glob()
+                });
+            if let Some(import) = import {
+                return Some(Some((
+                    tr.name(db).as_str().into(),
+                    self.import_reference(import)?,
+                )));
+            }
+        }
+        let sema = hir::Semantics::new(db);
+        let syntax = sema.parse_or_expand(self.file);
+        let caller_pos = self.positions.model(at);
+        if !syntax.text_range().contains_range(caller_pos) {
+            return None;
+        }
+        let source = self.file.file_id()?;
+        let (_, map) = Body::with_source_map(db, owner);
+        let blocks = syntax
+            .covering_element(caller_pos)
+            .ancestors()
+            .filter_map(ast::StmtList::cast);
+        for block in blocks {
+            let mut lists = vec![(self.file, block.syntax().clone())];
+            for (_, id) in map.expansions() {
+                let f = hir_expand::HirFileId::from(*id);
+                if let Some(origin) = f.original_call_node(db)
+                    && origin.file_id == source
+                    && block
+                        .syntax()
+                        .children()
+                        .filter_map(crate::symbol::statement_macro)
+                        .any(|m| m.syntax() == &origin.value)
+                {
+                    lists.push((f, sema.parse_or_expand(f)));
+                }
+            }
+            for (file, list) in lists {
+                for tree in list
+                    .children()
+                    .filter_map(ast::Use::cast)
+                    .flat_map(|u| u.syntax().descendants().filter_map(ast::UseTree::cast))
+                {
+                    if tree.rename().and_then(|r| r.underscore_token()).is_none() {
+                        continue;
+                    }
+                    let path = tree.path()?;
+                    if sema.resolve_path(&path)
+                        == Some(hir::PathResolution::Def(hir::ModuleDef::Trait(tr)))
+                    {
+                        let origin = file
+                            .original_call_node(db)
+                            .and_then(|n| self.positions.source(n.value.text_range()));
+                        let tree = if origin.is_some() {
+                            tree
+                        } else {
+                            at_range(
+                                &self.original,
+                                self.positions.source(tree.syntax().text_range())?,
+                            )?
+                        };
+                        return Some(Some((
+                            tr.name(db).as_str().into(),
+                            Reference {
+                                import: Some(tree),
+                                expansion: origin,
+                            },
+                        )));
+                    }
+                }
+            }
+        }
+        Some(None)
+    }
+
+    fn import_reference(&self, import: ImportOrGlob) -> Option<Reference> {
+        let db: &Db = &self.db;
+        let (u, i) = match import {
+            ImportOrGlob::Import(i) => (i.use_, i.idx),
+            ImportOrGlob::Glob(i) => (i.use_, i.idx),
+        };
+        let src = u.child_source(db);
+        if Some(src.file_id.original_file(db)) != self.file.file_id() {
+            return None;
+        }
+        let mut tree = src.value[i].clone();
+        if !self.positions.is_empty() && src.file_id.file_id() == self.file.file_id() {
+            tree = at_range(
+                &self.original,
+                self.positions.source(tree.syntax().text_range())?,
+            )?;
+        }
+        Some(Reference {
+            import: Some(tree),
+            expansion: src
+                .file_id
+                .original_call_node(db)
+                .filter(|n| Some(n.file_id) == self.file.file_id())
+                .and_then(|n| self.positions.source(n.value.text_range())),
+        })
+    }
+
     fn context(&self, at: TextRange, name: &Name) -> Option<(Option<ScopeId>, HygieneId)> {
         let db: &Db = &self.db;
         let body = Body::of(db, self.owner?);
@@ -912,25 +1083,7 @@ impl Scope {
                 .and_then(|n| self.positions.source(n.value.text_range()))
         };
         if let Some(import) = import {
-            let (u, i) = match import {
-                ImportOrGlob::Import(i) => (i.use_, i.idx),
-                ImportOrGlob::Glob(i) => (i.use_, i.idx),
-            };
-            let src = u.child_source(db);
-            if Some(src.file_id.original_file(db)) != self.file.file_id() {
-                return None;
-            }
-            let mut tree = src.value[i].clone();
-            if !self.positions.is_empty() && src.file_id.file_id() == self.file.file_id() {
-                tree = at_range(
-                    &self.original,
-                    self.positions.source(tree.syntax().text_range())?,
-                )?;
-            }
-            return Some(Reference {
-                import: Some(tree),
-                expansion: original(src.file_id),
-            });
+            return self.import_reference(import);
         }
         Some(Reference {
             import: None,

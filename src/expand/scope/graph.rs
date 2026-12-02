@@ -241,6 +241,244 @@ impl CallGraph {
         }
     }
 
+    pub(crate) fn callable(&self, at: &Location) -> Option<Location> {
+        let db: &Db = &self.scope.db;
+        let caller = self.scope.file;
+        self.observe_paths(at, &at.node);
+        self.observe_method(at);
+        if !at.parents.is_empty() && !self.world.sysroot.replace(true) {
+            return None;
+        }
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(caller);
+            let range = self.scope.positions.model(at.range());
+            let def =
+                if let Some(call) = super::in_source::<ast::MethodCallExpr>(&sema, &tree, range) {
+                    hir::ModuleDef::from(sema.resolve_method_call(&call)?)
+                } else if let Some(call) = super::in_source::<ast::CallExpr>(&sema, &tree, range) {
+                    match sema.resolve_expr_as_callable(&call.expr()?)?.kind() {
+                        hir::CallableKind::Function(f) => f.into(),
+                        hir::CallableKind::TupleStruct(s) => s.into(),
+                        hir::CallableKind::TupleEnumVariant(v) => v.into(),
+                        _ => return None,
+                    }
+                } else {
+                    let pat = super::in_source::<ast::TupleStructPat>(&sema, &tree, range)?;
+                    let hir::PathResolution::Def(def) = sema.resolve_path(&pat.path()?)? else {
+                        return None;
+                    };
+                    def
+                };
+            self.definition(&sema, def, at)
+        })
+    }
+
+    pub(crate) fn observe_method(&self, at: &Location) {
+        let Some(i) = self.inventory.iter().position(|u| u.owner == at.krate) else {
+            return;
+        };
+        for n in at.ancestors() {
+            if let Some(list) = ast::StmtList::cast(n.clone()) {
+                for u in list.syntax().children().filter_map(ast::Use::cast) {
+                    for t in u
+                        .syntax()
+                        .descendants()
+                        .filter_map(ast::UseTree::cast)
+                        .filter(|t| t.use_tree_list().is_none())
+                    {
+                        self.observe(
+                            i,
+                            &crate::resolve::import_path(&t),
+                            &at.at(t.syntax().clone()),
+                            Some(Namespace::Type),
+                        );
+                    }
+                }
+            }
+            if let Some(f) = ast::Fn::cast(n) {
+                if let Some(p) = f.param_list() {
+                    self.observe_paths(at, p.syntax());
+                }
+                break;
+            }
+        }
+    }
+
+    fn definition(
+        &self,
+        sema: &hir::Semantics<'_, Db>,
+        def: hir::ModuleDef,
+        at: &Location,
+    ) -> Option<Location> {
+        let src = match def {
+            hir::ModuleDef::Function(f) => sema.source(f)?.map(|f| f.syntax().clone()),
+            hir::ModuleDef::Adt(a) => sema.source(a)?.map(|a| a.syntax().clone()),
+            hir::ModuleDef::EnumVariant(v) => sema.source(v)?.map(|v| v.syntax().clone()),
+            hir::ModuleDef::Trait(t) => sema.source(t)?.map(|t| t.syntax().clone()),
+            hir::ModuleDef::TypeAlias(a) => sema.source(a)?.map(|a| a.syntax().clone()),
+            hir::ModuleDef::Const(c) => sema.source(c)?.map(|c| c.syntax().clone()),
+            hir::ModuleDef::Static(s) => sema.source(s)?.map(|s| s.syntax().clone()),
+            hir::ModuleDef::Macro(m) => sema.source(m)?.map(|m| m.syntax().clone()),
+            _ => return None,
+        };
+        let db = sema.db;
+        let id = src.file_id.original_file(db);
+        let module = def.module(db)?;
+        let krate = base_db::Crate::from(module.krate(db));
+        let i = self.crates.iter().position(|&c| c == krate)?;
+        let root = sema.parse_or_expand(src.file_id);
+        let mut loc = if id == self.caller && src.file_id.file_id().is_some() {
+            let r = self.scope.positions.source(src.value.text_range())?;
+            let original = at.file_root();
+            let node = original
+                .covering_element(r)
+                .ancestors()
+                .find(|n| n.kind() == src.value.kind() && n.text_range() == r)?;
+            at.at(node)
+        } else {
+            Location::root(root, krate.data(db).edition).at(src.value)
+        };
+        loc.krate.clone_from(&self.inventory[i].owner);
+        loc.module = self
+            .modules
+            .get(&id.file_id(db))
+            .cloned()
+            .unwrap_or_default();
+        loc.world = Some(self.world.clone());
+        Some(loc)
+    }
+
+    pub(crate) fn symbol(&self, at: &Location, name: &str) -> Option<Location> {
+        let db: &Db = &self.scope.db;
+        let path = crate::fragment::path(name, at.edition).ok()?;
+        self.observe(0, name, at, None);
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(self.scope.file);
+            let range = self.scope.positions.model(at.range());
+            let n = tree
+                .text_range()
+                .contains_range(range)
+                .then(|| tree.covering_element(range))?
+                .ancestors()
+                .next()?;
+            let scope = sema.scope(&n)?;
+            let def = if let Some(hir::PathResolution::Def(d)) = scope.speculative_resolve(&path) {
+                d
+            } else {
+                let parent = path.qualifier()?;
+                self.observe(
+                    0,
+                    &crate::resolve::path_name(&parent),
+                    at,
+                    Some(Namespace::Type),
+                );
+                let hir::PathResolution::Def(owner) = scope.speculative_resolve(&parent)? else {
+                    return None;
+                };
+                let name =
+                    Name::new_root(crate::resolve::ident(path.segment()?.name_ref()?.text()));
+                let items = match owner {
+                    hir::ModuleDef::Adt(a) => {
+                        let mut found = Vec::new();
+                        a.ty(db).iterate_path_candidates(
+                            db,
+                            &scope,
+                            &scope.visible_traits().0,
+                            Some(&name),
+                            |it| {
+                                if !found.contains(&it) {
+                                    found.push(it);
+                                }
+                                None::<()>
+                            },
+                        );
+                        found
+                    }
+                    hir::ModuleDef::Trait(t) => t
+                        .items(db)
+                        .into_iter()
+                        .filter(|i| i.name(db).as_ref() == Some(&name))
+                        .collect(),
+                    _ => return None,
+                };
+                let [item] = items.as_slice() else {
+                    return None;
+                };
+                (*item).into()
+            };
+            self.definition(&sema, def, at)
+        })
+    }
+
+    pub(crate) fn path_target(
+        &self,
+        at: &Location,
+        path: &ast::Path,
+        target: &Location,
+    ) -> Option<bool> {
+        let db: &Db = &self.scope.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(self.scope.file);
+            let p = super::in_source(
+                &sema,
+                &tree,
+                self.scope
+                    .positions
+                    .model(at.at(path.syntax().clone()).range()),
+            )?;
+            let hir::PathResolution::Def(def) = sema.resolve_path(&p)? else {
+                return Some(false);
+            };
+            let d = self.definition(&sema, def, at)?;
+            Some(d.krate == target.krate && d.module == target.module && d.same(target))
+        })
+    }
+
+    pub(crate) fn method_target(&self, at: &Location, desired: &ast::Path) -> Option<bool> {
+        use hir::AsAssocItem;
+        let db: &Db = &self.scope.db;
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let tree = sema.parse_or_expand(self.scope.file);
+            let call = super::in_source::<ast::MethodCallExpr>(
+                &sema,
+                &tree,
+                self.scope.positions.model(at.range()),
+            )?;
+            let receiver = sema.type_of_expr(&call.receiver()?)?.original;
+            let scope = sema.scope(call.syntax())?;
+            let name = desired.segment()?.name_ref()?;
+            let member = Name::new_root(crate::resolve::ident(name.text()));
+            let mut candidates = Vec::new();
+            receiver.iterate_method_candidates(db, &scope, Some(&member), |f| {
+                if !candidates.contains(&f) {
+                    candidates.push(f);
+                }
+                None::<()>
+            });
+            let [f] = candidates.as_slice() else {
+                return None;
+            };
+            let target = self.symbol(at, &crate::resolve::path_name(desired))?;
+            if let Some(d) = self.definition(&sema, (*f).into(), at)
+                && d.krate == target.krate
+                && d.same(&target)
+            {
+                return Some(true);
+            }
+            let tr = f.as_assoc_item(db)?.container_or_implemented_trait(db)?;
+            let t = tr
+                .items(db)
+                .into_iter()
+                .find_map(|i| i.as_function().filter(|f| f.name(db) == member))?;
+            let d = self.definition(&sema, t.into(), at)?;
+            Some(d.krate == target.krate && d.same(&target))
+        })
+    }
+
     pub(in super::super) fn binding_names(
         &self,
         at: &Location,

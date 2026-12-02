@@ -332,14 +332,37 @@ impl Exits {
                     self.macros
                         .bound(source, view, &at, name.syntax().text_range())
                 });
-            imports.visit(
-                &self.definitions,
-                &at,
-                self.macros.parents(view),
-                bound,
-                self.macros.source_range(view, node.text_range()),
-                self.macros.scope(),
-            )?;
+            let method = if bound.is_none()
+                && let Some(call) = ast::MethodCallExpr::cast(node.clone())
+                && let Some(graph) = self.macros.graph()
+            {
+                let origin = self.macros.parents(view).last().unwrap_or(&at);
+                graph.observe_method(origin);
+                let range = self
+                    .macros
+                    .source_range(view, node.text_range())
+                    .unwrap_or_else(|| origin.range());
+                graph
+                    .scope()
+                    .method_import(&self.macros, view, &call, range)
+                    .map(|import| (call, import))
+            } else {
+                None
+            };
+            if let Some((call, import)) = method {
+                if let Some((name, r)) = import {
+                    imports.method(&call, &name, r)?;
+                }
+            } else {
+                imports.visit(
+                    &self.definitions,
+                    &at,
+                    self.macros.parents(view),
+                    bound,
+                    self.macros.source_range(view, node.text_range()),
+                    self.macros.scope(),
+                )?;
+            }
         }
         if let Some(call) = ast::MacroCall::cast(node.clone()) {
             if node.parent().is_some_and(|n| {

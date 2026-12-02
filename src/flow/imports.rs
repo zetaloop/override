@@ -50,10 +50,11 @@ impl Imports {
                         .is_some_and(|p| ast::StmtList::can_cast(p.kind()))
             })
             .any(|n| !moved.contains(&destination.at(n)));
-        let has_macro_scope = if owner
-            .syntax()
-            .descendants()
-            .any(|n| ast::MacroCall::can_cast(n.kind()))
+        let has_macro_scope = if has_locals
+            || owner
+                .syntax()
+                .descendants()
+                .any(|n| ast::MacroCall::can_cast(n.kind()))
         {
             macros.load_scope(source, &destination)?
         } else {
@@ -141,6 +142,29 @@ impl Imports {
                 symbol::lookup(definitions, dest, name, Some(namespace), &mut HashSet::new()).as_slice(),
                 [other] if b.same_target(other)
             ))?;
+        }
+        Ok(())
+    }
+
+    pub fn method(
+        &mut self,
+        call: &ast::MethodCallExpr,
+        name: &str,
+        reference: Reference,
+    ) -> Result<()> {
+        let Some(tree) = reference.import else {
+            return Ok(());
+        };
+        let pos = reference
+            .expansion
+            .unwrap_or_else(|| tree.syntax().text_range());
+        if reference.expansion.is_some() {
+            self.check_declaration(&call.to_string(), pos)?;
+        }
+        if self.moved.range().contains_range(pos) {
+            self.record_leaf(pos);
+        } else if self.caller.is_none() {
+            self.import(&tree, name);
         }
         Ok(())
     }

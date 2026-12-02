@@ -1358,6 +1358,24 @@ pub(crate) fn call_declaration(
         }
         return Ok(*declaration.clone());
     }
+    if location.parents.is_empty()
+        && location.file_root() == &source.root
+        && !ast::MethodCallExpr::cast(location.node.clone())
+            .and_then(|m| m.name_ref())
+            .is_some_and(|n| source.bound(location, n.syntax().text_range()).is_some())
+    {
+        let graph = crate::expand::CallGraph::for_source(source, location)?;
+        if let Some(decl) = graph
+            .as_ref()
+            .and_then(|g| g.callable(location))
+            .filter(|d| kind(d.node.kind()))
+        {
+            return Ok(decl);
+        }
+        if let Some(w) = &source.world {
+            w.sysroot.set(true);
+        }
+    }
     let mut reference = location.clone();
     let mut name = call_name(&location.node)
         .or_else(|| {
