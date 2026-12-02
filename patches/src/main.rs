@@ -46,6 +46,9 @@ fn main() -> Result<()> {
         if name == "override-mbe" {
             stdlib::embed(&mut sources)?;
         }
+        if name == "override-hir" {
+            stdlib::interfaces(&mut sources)?;
+        }
         sources.manifest(|manifest| {
             let dependencies = table(manifest, "dependencies")?;
             if matches!(name, "override-lexer" | "override-syntax") {
@@ -115,27 +118,39 @@ fn prepare(upstream: &Package, out: &Path, name: &str, version: &str) -> Result<
             fs::remove_file(path)?;
         }
     }
-    fs::write(
-        sources.path("LICENSE-MIT")?,
-        format!(
-            "Copyright (c) The Rust Project Contributors\nCopyright (c) 2026 zetaloop\n\n{}",
-            include_str!("../../LICENSE")
-                .split_once("Permission")
-                .map(|(_, notice)| format!("Permission{notice}"))
-                .ok_or("LICENSE has no permission notice")?
-        ),
-    )?;
+    let mit = format!(
+        "Copyright (c) The Rust Project Contributors\nCopyright (c) 2026 zetaloop\n\n{}",
+        include_str!("../../LICENSE")
+            .split_once("Permission")
+            .map(|(_, notice)| format!("Permission{notice}"))
+            .ok_or("LICENSE has no permission notice")?
+    );
+    if name == "override-hir" {
+        fs::write(
+            sources.path("LICENSE")?,
+            format!(
+                "The standard library interfaces in src/sysroot are covered by the notices and license texts in COPYRIGHT-library.html. Other sources:\n\n{mit}"
+            ),
+        )?;
+    } else {
+        fs::write(sources.path("LICENSE-MIT")?, mit)?;
+    }
     let data = upstream.data();
     sources.manifest(|manifest| {
         let package = table(manifest, "package")?;
         package.insert("name".into(), name.into());
         package.insert("version".into(), version.into());
-        let license = if name == "override-lexer" {
-            "MIT AND Unicode-3.0"
+        if name == "override-hir" {
+            package.remove("license");
+            package.insert("license-file".into(), "LICENSE".into());
         } else {
-            "MIT"
-        };
-        package.insert("license".into(), license.into());
+            let license = if name == "override-lexer" {
+                "MIT AND Unicode-3.0"
+            } else {
+                "MIT"
+            };
+            package.insert("license".into(), license.into());
+        }
         package.insert(
             "description".into(),
             format!("{} {} for override", data.name, data.version).into(),
