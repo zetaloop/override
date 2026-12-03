@@ -418,30 +418,6 @@ pub(crate) fn absolute(name: &str, module: &str) -> String {
     parts.join("::")
 }
 
-fn paths(location: &Location, name: &str) -> Vec<String> {
-    let mut current = name.to_owned();
-    let aliases = imports(location);
-    let mut seen = HashSet::new();
-    while seen.insert(current.clone()) {
-        let head = current.split("::").next().unwrap_or("");
-        let Some((_, target)) = aliases.iter().find(|(alias, _)| alias == head) else {
-            break;
-        };
-        current = format!("{target}{}", &current[head.len()..]);
-    }
-    let module = module_path(location);
-    let mut paths = vec![absolute(&current, &module)];
-    if !current.contains("::") {
-        paths.extend(
-            aliases
-                .iter()
-                .filter(|(alias, _)| alias == "*")
-                .map(|(_, prefix)| absolute(&format!("{prefix}::{current}"), &module)),
-        );
-    }
-    paths
-}
-
 pub(crate) fn expected_type(location: &Location) -> Option<ast::Type> {
     let mut node = location.node.clone();
     loop {
@@ -752,272 +728,169 @@ pub(crate) fn argument(
     .map(|i| location.at(arguments[i].clone())))
 }
 
-fn nominal_types(source: &Source, usage: &Location, text: &str) -> Vec<Location> {
-    let mut usage = usage.clone();
-    let mut text = text.to_owned();
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    loop {
-        let Ok(mut ty) = fragment::ty(&text, usage.edition) else {
-            break;
-        };
-        while let ast::Type::RefType(reference) = &ty {
-            let Some(inner) = reference.ty() else { break };
-            ty = inner;
-        }
-        let ast::Type::PathType(ty) = ty else { break };
-        let Some(path) = ty.path() else { break };
-        let name = path_name(&path);
-        if !seen.insert((module_path(&usage), name.clone())) {
-            break;
-        }
-        let Some(head) = name.split("::").next() else {
-            break;
-        };
-        if usage
-            .ancestors()
-            .iter()
-            .flat_map(|node| node.children())
-            .filter_map(ast::GenericParamList::cast)
-            .flat_map(|list| list.generic_params())
-            .any(|parameter| {
-                parameter
-                    .syntax()
-                    .children()
-                    .find_map(ast::Name::cast)
-                    .is_some_and(|parameter| parameter.text() == head)
-            })
-        {
-            break;
-        }
-        let kind = |kind| {
-            matches!(
-                kind,
-                SyntaxKind::STRUCT
-                    | SyntaxKind::ENUM
-                    | SyntaxKind::VARIANT
-                    | SyntaxKind::UNION
-                    | SyntaxKind::TRAIT
-                    | SyntaxKind::TYPE_ALIAS
-            )
-        };
-        let local = usage
-            .ancestors()
-            .into_iter()
-            .filter_map(ast::StmtList::cast)
-            .find_map(|scope| {
-                scope.syntax().children().find(|node| {
-                    (kind(node.kind()) || node.kind() == SyntaxKind::MODULE)
-                        && node
-                            .children()
-                            .find_map(ast::Name::cast)
-                            .is_some_and(|name| name.text() == head)
-                })
-            });
-        let candidates = if let Some(local) = local {
-            let local = usage.at(local);
-            if name == head {
-                vec![local]
-            } else {
-                let wanted = format!("{}{}", qualified(&local), &name[head.len()..]);
-                local
-                    .descendants()
-                    .into_iter()
-                    .filter(|candidate| {
-                        kind(candidate.node.kind()) && qualified(candidate) == wanted
-                    })
-                    .collect()
-            }
-        } else {
-            let paths = paths(&usage, &name);
-            declarations(source)
-                .into_iter()
-                .filter_map(|(module, candidate)| {
-                    let full = [module, qualified(&candidate)]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    (kind(candidate.node.kind()) && paths.contains(&full)).then_some(candidate)
-                })
-                .collect::<Vec<_>>()
-        };
-        let [candidate] = candidates.as_slice() else {
-            break;
-        };
-        result.push(candidate.clone());
-        let Some(alias) = ast::TypeAlias::cast(candidate.node.clone()) else {
-            break;
-        };
-        let Some(ty) = alias.ty() else { break };
-        text = fragment::spelling(ty.syntax());
-        usage = candidate.clone();
-    }
-    result
-}
-
-fn references_type(source: &Source, usage: &Location, name: &str, target: &Location) -> bool {
-    let references = nominal_types(source, usage, name);
-    if let Some(record) =
-        ast::RecordExpr::cast(target.node.clone()).and_then(|record| record.path())
-    {
-        let record = path_name(&record);
-        let targets = nominal_types(source, target, &record);
-        if references.is_empty() && targets.is_empty() {
-            let target_paths = paths(target, &record);
-            return paths(usage, name)
-                .iter()
-                .any(|path| target_paths.contains(path));
-        }
-        references
-            .iter()
-            .any(|reference| targets.iter().any(|target| reference.same(target)))
-    } else {
-        references.iter().any(|reference| reference.same(target))
-    }
+fn named_fields(location: &Location, list: &SyntaxNode, names: &[String]) -> Vec<Location> {
+    list.children()
+        .filter(|field| {
+            let member = ra_ap_syntax::match_ast! {match field {
+                ast::RecordField(f) => f.name().map(|n| n.to_string()),
+                ast::RecordExprField(f) => f.field_name().map(|n| n.to_string()),
+                ast::RecordPatField(f) => f.field_name().map(|n| n.to_string()),
+                _ => None,
+            }};
+            member.is_some_and(|n| names.iter().any(|wanted| ident(wanted) == ident(&n)))
+        })
+        .map(|field| location.at(field))
+        .collect()
 }
 
 pub(crate) fn fields(source: &Source, location: &Location, name: &str) -> Result<Vec<Location>> {
+    use ra_ap_syntax::{TextRange, TextSize};
     fragment::name(name, source.edition)?;
     let constructor = matches!(
         location.node.kind(),
         SyntaxKind::CALL_EXPR | SyntaxKind::TUPLE_STRUCT_PAT
     );
+    let list = crate::select::field_list(&location.node);
+    if !constructor && list.is_none() {
+        return Ok(Vec::new());
+    }
+    let record = list.as_ref().is_some_and(|l| {
+        matches!(
+            l.kind(),
+            SyntaxKind::RECORD_FIELD_LIST
+                | SyntaxKind::RECORD_EXPR_FIELD_LIST
+                | SyntaxKind::RECORD_PAT_FIELD_LIST
+        )
+    });
+    let layouts = source
+        .roots()
+        .filter_map(|r| {
+            let pat = ast::Pat::cast(r.root.clone())?;
+            if !pattern_names(&pat).iter().any(|n| ident(n) == ident(name)) {
+                return None;
+            }
+            let path = match &pat {
+                ast::Pat::TupleStructPat(p) if !record => p.path()?,
+                ast::Pat::RecordPat(p) if record => p.path()?,
+                _ => return None,
+            };
+            Some((pat, path))
+        })
+        .collect::<Vec<_>>();
+    if record && layouts.is_empty() {
+        return Ok(named_fields(
+            location,
+            list.as_ref().unwrap(),
+            &[name.into()],
+        ));
+    }
+    if source.world.is_none() {
+        return crate::select::in_cases(source, std::slice::from_ref(location), |s, l| {
+            fields(s, l, name)
+        });
+    }
+    let mut model = source.clone();
+    let mut ranges = Vec::new();
+    if !layouts.is_empty() {
+        let mut text = source.to_string();
+        text.push_str("\nconst _: () = {");
+        for (_, p) in &layouts {
+            text.push_str("let _: ");
+            let start = TextSize::of(&*text);
+            text.push_str(&p.to_string());
+            ranges.push(TextRange::new(start, TextSize::of(&*text)));
+            text.push(';');
+        }
+        text.push_str("};");
+        model.root = fragment::file(&text, source.edition)?;
+    }
+    let graph = crate::expand::CallGraph::for_source(&model, location)?;
     let owner = if constructor {
-        &call_declaration(source, location, callable)?
+        match &location.declaration {
+            Some(d) => *d.clone(),
+            None => resolve_call(&model, location, graph.as_ref())?.ok_or_else(|| {
+                format!(
+                    "declaration of `{}` is unavailable; supply its declaration",
+                    location.node
+                )
+            })?,
+        }
     } else {
-        location
+        location.clone()
     };
-    let Some(list) = crate::select::field_list(&owner.node)
-        .filter(|l| !constructor || ast::TupleFieldList::can_cast(l.kind()))
-    else {
+    let Some(list) = crate::select::field_list(&owner.node) else {
         return Ok(Vec::new());
     };
-    let refers = |at: &Location, path: &str| references_type(source, at, path, owner);
-    if matches!(
-        list.kind(),
-        SyntaxKind::RECORD_FIELD_LIST
-            | SyntaxKind::RECORD_EXPR_FIELD_LIST
-            | SyntaxKind::RECORD_PAT_FIELD_LIST
-    ) {
-        let mut names = vec![name.to_owned()];
-        for usage in source.roots() {
-            if let Some(pattern) = ast::RecordPat::cast(usage.node.clone())
-                && pattern
-                    .path()
-                    .is_some_and(|path| refers(&usage, &path_name(&path)))
-                && let Some(fields) = pattern.record_pat_field_list()
-            {
-                for field in fields.fields() {
-                    if field
-                        .pat()
-                        .is_some_and(|pattern| binding_name(pattern, name))
-                        && let Some(field) = field.name_ref()
-                    {
-                        names.push(field.text().to_string());
-                    }
-                }
-            }
-        }
-        return Ok(list
-            .children()
-            .filter(|field| {
-                let member = ra_ap_syntax::match_ast! {match field {
-                    ast::RecordField(f) => f.name().map(|n|n.to_string()),
-                    ast::RecordExprField(f) => f.field_name().map(|n|n.to_string()),
-                    ast::RecordPatField(f) => f.field_name().map(|n|n.to_string()),
-                    _ => None,
-                }};
-                member.is_some_and(|n| names.iter().any(|name| ident(name) == ident(&n)))
-            })
-            .map(|field| location.at(field))
-            .collect());
+    if constructor && !ast::TupleFieldList::can_cast(list.kind()) {
+        return Ok(Vec::new());
     }
-    let fields: Vec<_> = list
+    let fields = list
         .children()
         .filter(|n| ast::TupleField::can_cast(n.kind()) || ast::Type::can_cast(n.kind()))
-        .collect();
-    let mut positions = HashSet::new();
-    for (_, usage) in declarations(source) {
-        if let Some(pattern) = ast::TupleStructPat::cast(usage.node.clone())
-            && usage.node == usage.root
-            && pattern
-                .path()
-                .is_some_and(|path| refers(&usage, &path_name(&path)))
-        {
-            for (index, field) in tuple_pattern_bindings(pattern.fields(), fields.len())? {
-                if binding_name(field, name) {
-                    positions.insert(index);
+        .collect::<Vec<_>>();
+    let resolved = graph
+        .as_ref()
+        .and_then(|g| g.fields(location, (!record).then_some(name), &ranges));
+    let (matches, mut positions) = resolved.unwrap_or_else(|| {
+        let path = ast::RecordExpr::cast(location.node.clone())
+            .and_then(|r| r.path())
+            .or_else(|| ast::RecordPat::cast(location.node.clone())?.path());
+        let matched = layouts
+            .iter()
+            .map(|(_, p)| path.as_ref().is_some_and(|r| path_name(r) == path_name(p)))
+            .collect();
+        (matched, Vec::new())
+    });
+    let mut names = vec![name.to_owned()];
+    for ((pat, _), matched) in layouts.into_iter().zip(matches) {
+        if !matched {
+            continue;
+        }
+        match pat {
+            ast::Pat::RecordPat(p) => {
+                for f in p
+                    .record_pat_field_list()
+                    .into_iter()
+                    .flat_map(|l| l.fields())
+                {
+                    if f.pat().is_some_and(|p| binding_name(p, name))
+                        && let Some(n) = f.name_ref()
+                    {
+                        names.push(n.to_string());
+                    }
                 }
             }
-        }
-        if let Some(function) = ast::Fn::cast(usage.node.clone())
-            && function
-                .name()
-                .is_some_and(|function| function.text() == name)
-            && usage
-                .ancestors()
-                .into_iter()
-                .find_map(ast::Impl::cast)
-                .and_then(|implementation| implementation.self_ty())
-                .is_some_and(|ty| refers(&usage, &fragment::spelling(ty.syntax())))
-        {
-            let mut next = function.body().map(ast::Expr::BlockExpr);
-            while let Some(expr) = next {
-                next = match expr {
-                    ast::Expr::BlockExpr(block) if block.modifier().is_none() => {
-                        block.stmt_list().and_then(|list| {
-                            let mut statements = list.statements();
-                            match (statements.next(), statements.next(), list.tail_expr()) {
-                                (None, _, tail) => tail,
-                                (Some(ast::Stmt::ExprStmt(stmt)), None, None) => stmt
-                                    .expr()
-                                    .filter(|e| matches!(e, ast::Expr::ReturnExpr(_))),
-                                _ => None,
-                            }
-                        })
+            ast::Pat::TupleStructPat(p) => {
+                for (i, p) in tuple_pattern_bindings(p.fields(), fields.len())? {
+                    if binding_name(p, name) {
+                        positions.push(i);
                     }
-                    ast::Expr::ParenExpr(e) => e.expr(),
-                    ast::Expr::RefExpr(e) => e.expr(),
-                    ast::Expr::ReturnExpr(e) => e.expr(),
-                    ast::Expr::FieldExpr(field) => {
-                        if field
-                            .expr()
-                            .is_some_and(|e| fragment::spelling(e.syntax()) == "self")
-                            && let Some(index) = field
-                                .name_ref()
-                                .map(|n| n.text().to_string())
-                                .or_else(|| field.index_token().map(|t| t.text().to_string()))
-                                .and_then(|s| s.parse::<usize>().ok())
-                        {
-                            positions.insert(index);
-                        }
-                        break;
-                    }
-                    _ => None,
-                };
+                }
             }
+            _ => {}
         }
     }
-    let members: Option<Vec<_>> = ast::TupleStructPat::cast(location.node.clone())
-        .map(|p| p.fields().map(|p| p.syntax().clone()).collect())
+    if record {
+        return Ok(named_fields(location, &list, &names));
+    }
+    let members = ast::TupleStructPat::cast(location.node.clone())
+        .map(|p| p.fields().map(|n| n.syntax().clone()).collect::<Vec<_>>())
         .or_else(|| {
-            arguments(&location.node).map(|args| args.args().map(|e| e.syntax().clone()).collect())
+            arguments(&location.node).map(|l| l.args().map(|e| e.syntax().clone()).collect())
         });
     let mut found = Vec::new();
-    for (i, field) in fields
+    for (i, n) in fields
         .iter()
         .enumerate()
         .filter(|(i, _)| positions.contains(i))
     {
-        if let Some(members) = &members {
-            if let Some(j) =
-                parameters::corresponding(&fields, members, &[i], source, owner, location)?
+        if let Some(m) = &members {
+            if let Some(j) = parameters::corresponding(&fields, m, &[i], source, &owner, location)?
             {
-                found.push(location.at(members[j].clone()));
+                found.push(location.at(m[j].clone()));
             }
         } else {
-            found.push(location.at(field.clone()));
+            found.push(location.at(n.clone()));
         }
     }
     Ok(found)

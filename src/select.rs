@@ -245,34 +245,9 @@ impl Selector {
         if source.world.is_none()
             && (self.conditional() || scopes.iter().any(|s| !s.conditions.is_empty()))
         {
-            let mut found = Vec::<Location>::new();
-            for scope in scopes {
-                for (facts, locations) in crate::condition::Case::each(&scope.conditions, |case| {
-                    #[cfg(feature = "build")]
-                    if !case.discover(source)? {
-                        return Ok(Vec::new());
-                    }
-                    let (source, location) = source.in_case(scope, case);
-                    let mut matches = self.resolve(&source, &[location])?;
-                    for m in &mut matches {
-                        if m.symbol.is_some() {
-                            m.declaration = Some(Box::new(crate::symbol::declaration(&source, m)?));
-                        }
-                    }
-                    Ok(matches)
-                })? {
-                    for mut location in locations {
-                        location.world = None;
-                        location.module.clone_from(&scope.module);
-                        location.edition = scope.edition;
-                        location.conditions = vec![facts.clone()];
-                        if !found.iter_mut().any(|m| m.merge(&location)) {
-                            found.push(location)
-                        }
-                    }
-                }
-            }
-            return Ok(found);
+            return in_cases(source, scopes, |s, loc| {
+                self.resolve(s, std::slice::from_ref(loc))
+            });
         }
         let mut current = scopes.to_vec();
         for step in &self.steps {
@@ -417,6 +392,41 @@ impl Selector {
         }
         Ok(current)
     }
+}
+
+pub(crate) fn in_cases(
+    source: &Source,
+    scopes: &[Location],
+    mut query: impl FnMut(&Source, &Location) -> Result<Vec<Location>>,
+) -> Result<Vec<Location>> {
+    let mut found = Vec::<Location>::new();
+    for scope in scopes {
+        for (facts, locations) in crate::condition::Case::each(&scope.conditions, |case| {
+            #[cfg(feature = "build")]
+            if !case.discover(source)? {
+                return Ok(Vec::new());
+            }
+            let (source, location) = source.in_case(scope, case);
+            let mut matches = query(&source, &location)?;
+            for m in &mut matches {
+                if m.symbol.is_some() {
+                    m.declaration = Some(Box::new(crate::symbol::declaration(&source, m)?));
+                }
+            }
+            Ok(matches)
+        })? {
+            for mut location in locations {
+                location.world = None;
+                location.module.clone_from(&scope.module);
+                location.edition = scope.edition;
+                location.conditions = vec![facts.clone()];
+                if !found.iter_mut().any(|m| m.merge(&location)) {
+                    found.push(location)
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 impl Part {
