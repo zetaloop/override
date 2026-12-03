@@ -42,13 +42,6 @@ fn main() -> Result<()> {
         if name == "override-lexer" {
             embed_unicode(&mut sources, &patches)?;
         }
-        if name == "override-mbe" {
-            mount(
-                &mut sources,
-                "stdlib",
-                include_str!(concat!(env!("OUT_DIR"), "/stdlib.rs")),
-            )?;
-        }
         if name == "override-hir" {
             let out = sources.path("src/sysroot")?;
             for &(_, _, files) in r#override::sysroot::CRATES {

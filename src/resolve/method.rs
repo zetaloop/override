@@ -152,7 +152,7 @@ pub(crate) fn associated_call(
             let owner = crate::expand::CallGraph::for_source(&source, &loc)?
                 .and_then(|g| g.qualifier(&loc));
             if owner.is_none() {
-                case.sysroot.set(true);
+                case.request_types();
             }
             owner.map(|s|Some((case.caller_facts(),s))).ok_or_else(|| {
             format!("cannot resolve the receiver of `{call}`; bind the method to its owning type")

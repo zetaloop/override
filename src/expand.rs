@@ -11,7 +11,7 @@ use span::{
 use syntax_bridge::{DocCommentDesugarMode, SpanMapper, TopEntryPoint};
 
 use crate::{
-    Result, Source, fragment, resolve,
+    Result, Source, resolve,
     source::Location,
     symbol::{self, Binding, Namespace},
 };
@@ -230,25 +230,6 @@ impl Macros {
             .map(|lit| lit.to_string().trim_matches('"').parse::<usize>())
             .transpose()?
             .unwrap_or(128);
-        std::thread_local! {
-            static STDLIB: std::cell::LazyCell<Vec<Location>> = std::cell::LazyCell::new(|| {
-                let mut defs = Vec::new();
-                for &(module, edition, text) in crate::stdlib::SOURCES {
-                    let node = fragment::file(text, edition).expect("valid embedded stdlib source");
-                    let mut root = Location::root(node, edition);
-                    let (krate, path) = module.split_once("::").unwrap_or((module, ""));
-                    root.krate = krate.into();
-                    root.module = path.into();
-                    defs.extend(
-                        root.node
-                            .descendants()
-                            .filter(|n| n == &root.node || ast::Item::can_cast(n.kind()))
-                            .map(|n| root.at(n)),
-                    );
-                }
-                defs
-            });
-        }
         for root in roots {
             self.definitions.extend(
                 root.node
@@ -257,35 +238,7 @@ impl Macros {
                     .map(|n| root.at(n)),
             );
         }
-        STDLIB.with(|defs| self.definitions.extend_from_slice(defs));
         Ok(())
-    }
-
-    fn global(&self, site: &Location, name: &str) -> Result<Binding> {
-        let matches = symbol::global(
-            &self.definitions,
-            site,
-            name,
-            Some(Namespace::Macro),
-            &mut HashSet::new(),
-        );
-        Self::one(matches, name)
-    }
-
-    fn one(matches: Vec<Binding>, name: &str) -> Result<Binding> {
-        match matches.as_slice() {
-            [b] if b.unresolved.is_none() => Ok(b.clone()),
-            [b] if let Some(target) = &b.unresolved
-                && target != name =>
-            {
-                Err(
-                    format!("`{name}!` resolves to `{target}`, whose definition is unavailable")
-                        .into(),
-                )
-            }
-            [] | [_] => Err(format!("definition of `{name}!` is unavailable").into()),
-            _ => Err(format!("definition of `{name}!` is ambiguous").into()),
-        }
     }
 
     fn origin(&self, mut view: usize, mut range: TextRange) -> Option<&Location> {
@@ -400,52 +353,23 @@ impl Macros {
         source.bound(site, range)
     }
 
-    fn resolve(
-        &self,
-        source: &Source,
-        parent: usize,
-        at: &Location,
-        path: &ast::Path,
-    ) -> Result<Binding> {
+    fn resolve(&self, parent: usize, at: &Location, path: &ast::Path) -> Result<Binding> {
         let name = resolve::path_name(path);
-        let origin = self
-            .origin(parent, path.syntax().text_range())
-            .unwrap_or(at);
-        if let Some(path) = name.strip_prefix("$crate::") {
-            let name = if origin.krate.is_empty() {
-                path.to_owned()
-            } else {
-                format!("{}::{path}", origin.krate)
-            };
-            return self.global(origin, &name);
-        }
-        let (matches, site) = symbol::scoped(
-            &self.definitions,
-            at,
-            self.parents(parent),
-            &name,
-            Namespace::Macro,
-        );
-        if matches
-            .iter()
-            .any(|b| b.unresolved.is_none() || !b.imports.is_empty())
-            && !self.excludes_macro_globs(site, &name, &matches)
-        {
-            return Self::one(matches, &name);
-        }
-        if !name.contains("::")
-            && !site
-                .ancestors()
-                .iter()
-                .any(|n| attribute(n, "no_implicit_prelude").is_some())
-        {
-            let core = source
-                .roots()
-                .any(|r| r.module.is_empty() && attribute(&r.node, "no_std").is_some());
-            let krate = if core { "core" } else { "std" };
-            return self.global(site, &format!("{krate}::{name}"));
-        }
-        Err(format!("definition of `{name}!` is unavailable").into())
+        self.graph
+            .as_ref()
+            .and_then(|g| {
+                if let Some(tail) = name.strip_prefix("$crate::") {
+                    g.crate_macro(
+                        self.origin(parent, path.syntax().text_range())
+                            .unwrap_or(at),
+                        tail,
+                    )
+                } else {
+                    g.macro_at(self.parents(parent).last().unwrap_or(at), &name)
+                }
+            })
+            .map(Into::into)
+            .ok_or_else(|| format!("definition of `{name}!` is unavailable").into())
     }
 
     fn excludes_macro_globs(&self, site: &Location, name: &str, candidates: &[Binding]) -> bool {
@@ -483,7 +407,10 @@ impl Macros {
             )
             .into());
         }
-        self.ensure_mounted_graph(source, at)?;
+        self.load_scope(
+            source,
+            self.parents(parent).last().cloned().as_ref().unwrap_or(at),
+        )?;
         let graph_parent = parent.checked_sub(1).and_then(|i| self.views[i].graph_call);
         let hit = self.graph.as_ref().and_then(|g| {
             g.binding(
@@ -496,7 +423,14 @@ impl Macros {
         });
         let (mut binding, graph_call) = match hit {
             Some(hit) => hit,
-            None => (self.resolve(source, parent, at, &path)?, None),
+            None => (
+                self.resolve(parent, at, &path).inspect_err(|_| {
+                    if let Some(g) = &self.graph {
+                        g.more_macro_sources();
+                    }
+                })?,
+                None,
+            ),
         };
         if self.graph.is_some() && !resolve::path_name(&path).starts_with("$crate::") {
             let (routes, _) = symbol::scoped(
@@ -526,7 +460,7 @@ impl Macros {
                 Namespace::Macro,
                 &binding,
                 |destination| {
-                    self.resolve(source, 0, destination, &path)
+                    self.resolve(0, destination, &path)
                         .is_ok_and(|b| binding.same_target(&b))
                 },
             )?;
@@ -579,12 +513,12 @@ impl Macros {
                     "2015"
                 };
                 let name = mac.name().ok_or("builtin has no name")?;
+                let target = format!("panic::{}_{era}", name.text());
                 definition = self
-                    .global(
-                        &definition,
-                        &format!("{}::panic::{}_{era}", definition.krate, name.text()),
-                    )?
-                    .declaration;
+                    .graph
+                    .as_ref()
+                    .and_then(|g| g.crate_macro(&definition, &target))
+                    .ok_or_else(|| format!("definition of `{target}!` is unavailable"))?;
                 self.declarative(&definition)?
             }
             Some(name) => Rule::Builtin(name.to_owned()),

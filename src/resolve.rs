@@ -263,7 +263,7 @@ pub(crate) fn types_equal(
             .ok_or("missing queried trait")?;
         let site = at.at(q.syntax().clone());
         if let Some(w) = &src.world {
-            w.sysroot.set(true);
+            w.request_types();
         }
         return crate::expand::CallGraph::for_source(&src, &site)?
             .and_then(|g| {
@@ -299,7 +299,7 @@ pub(crate) fn types_equal(
         if result.is_err()
             && let Some(w) = &source.world
         {
-            w.sysroot.set(true);
+            w.request_types();
         }
         return result;
     }
@@ -317,7 +317,7 @@ pub(crate) fn types_equal(
         .ok_or("missing type query in source context")?;
     let site = at.at(node);
     if let Some(world) = &src.world {
-        world.sysroot.set(true);
+        world.request_types();
     }
     let result = crate::expand::CallGraph::for_source(&src, &site)?.and_then(|g| {
         for ty in [actual, expected] {
@@ -594,7 +594,7 @@ pub(crate) fn call_declaration(
         return Ok(decl);
     }
     if let Some(w) = &source.world {
-        w.sysroot.set(true);
+        w.request_types();
     }
     Err(format!(
         "declaration of `{}` is unavailable; supply its declaration",

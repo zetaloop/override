@@ -480,9 +480,7 @@ impl Scope {
                 .collect::<Option<Vec<_>>>()
                 .unwrap_or_default();
             // Unsizing and other coercions depend on language items from core.
-            if ty.as_builtin().is_none()
-                && self.case.as_ref().is_some_and(|c| !c.sysroot.replace(true))
-            {
+            if ty.as_builtin().is_none() && self.case.as_ref().is_some_and(|c| !c.request_types()) {
                 return None;
             }
             let scope = self.destination(&sema)?;
@@ -524,7 +522,7 @@ impl Scope {
         if result.is_none()
             && let Some(c) = &self.case
         {
-            c.sysroot.set(true);
+            c.request_types();
         }
         result
     }

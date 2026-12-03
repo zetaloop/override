@@ -207,6 +207,14 @@ pub(crate) struct Configuration {
     pub site: Option<Rc<crate::expand::cargo::Site>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Sysroot {
+    #[default]
+    None,
+    Macros,
+    Full,
+}
+
 #[derive(Default)]
 pub(crate) struct Case {
     pub source: OnceCell<Source>,
@@ -214,7 +222,7 @@ pub(crate) struct Case {
     pub configuration: Configuration,
     pub next: RefCell<Option<Key>>,
     pub requested: Rc<RefCell<std::collections::BTreeSet<Key>>>,
-    pub sysroot: std::cell::Cell<bool>,
+    pub sysroot: std::cell::Cell<Sysroot>,
     pub fixed: RefCell<Facts>,
     pub impossible: std::cell::Cell<bool>,
     #[cfg(feature = "build")]
@@ -224,6 +232,15 @@ pub(crate) struct Case {
 impl std::fmt::Debug for Case {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.configuration.fmt(f)
+    }
+}
+
+impl Case {
+    pub fn request_types(&self) -> bool {
+        self.sysroot.replace(Sysroot::Full) == Sysroot::Full
+    }
+    pub fn request_macros(&self) {
+        self.sysroot.set(self.sysroot.get().max(Sysroot::Macros));
     }
 }
 

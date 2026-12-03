@@ -148,6 +148,7 @@ pub(crate) struct Unit {
 }
 
 pub(crate) struct CallGraph {
+    library: crate::condition::Sysroot,
     inventory: Vec<Inventory>,
     world: std::rc::Rc<Case>,
     pub(in super::super) scope: Scope,
@@ -183,7 +184,7 @@ impl CallGraph {
             .and_then(hir_expand::builtin::find_builtin_attr)
             .is_some_and(|e| e.is_test())
         {
-            self.world.sysroot.set(true);
+            self.world.request_types();
         }
         let sema = hir::Semantics::new(db);
         let krate = self.crates[index];
@@ -275,7 +276,7 @@ impl CallGraph {
         let caller = self.scope.file;
         self.observe_paths(at, &at.node);
         self.observe_method(at);
-        if !at.parents.is_empty() && !self.world.sysroot.replace(true) {
+        if !at.parents.is_empty() && !self.world.request_types() {
             return None;
         }
         hir::attach_db(db, || {
@@ -789,10 +790,15 @@ impl CallGraph {
             .map(|f| site.at(f.syntax().clone()))
             .unwrap_or_else(|| site.clone());
         let base = units.len();
-        let libraries = if source.world.as_ref().is_none_or(|c| c.sysroot.get()) {
-            crate::sysroot::CRATES
-        } else {
-            &[]
+        use crate::condition::Sysroot;
+        let library = source
+            .world
+            .as_ref()
+            .map_or(Sysroot::Full, |c| c.sysroot.get());
+        let libraries = match library {
+            Sysroot::None => &[][..],
+            Sysroot::Macros => crate::sysroot::MACROS,
+            Sysroot::Full => crate::sysroot::CRATES,
         };
         for (i, &(name, edition, _)) in libraries.iter().enumerate() {
             units.push(Unit {
@@ -869,7 +875,7 @@ impl CallGraph {
             let mut state = active.0.lock().unwrap();
             for (idx, unit) in units.iter().enumerate() {
                 let edition = unit.edition;
-                let library = idx.checked_sub(base).map(|i| crate::sysroot::CRATES[i].2);
+                let library = idx.checked_sub(base).map(|i| libraries[i].2);
                 let sysroot = library.is_some();
                 let durability = if sysroot {
                     Durability::HIGH
@@ -894,7 +900,8 @@ impl CallGraph {
                         .get(&(root_id, unit.root.clone()))
                         .map(|(id, _)| *id)
                 });
-                let registered = root.is_some();
+                let registered = root.is_some()
+                    && library.is_some_and(|files| state.roots[root_idx].1.len() >= files.len());
                 let mut loaded = std::collections::HashSet::new();
                 let mut dirty_texts = Vec::new();
                 let mut register = |p: &VfsPath, text: &str, input: Option<&File>| {
@@ -1079,6 +1086,7 @@ impl CallGraph {
             current.positions.clone(),
         )?;
         Some(Self {
+            library,
             scope,
             crates,
             caller,
@@ -1110,6 +1118,49 @@ impl CallGraph {
         ))
     }
 
+    pub(crate) fn more_macro_sources(&self) {
+        match self.library {
+            crate::condition::Sysroot::None => self.world.request_macros(),
+            crate::condition::Sysroot::Macros => {
+                self.world.request_types();
+            }
+            crate::condition::Sysroot::Full => {}
+        }
+    }
+
+    pub(crate) fn crate_macro(&self, origin: &Location, name: &str) -> Option<Location> {
+        use hir_def::resolver::HasResolver;
+        let db: &Db = &self.scope.db;
+        let k = self.crates[self
+            .inventory
+            .iter()
+            .position(|i| i.owner == origin.krate)?];
+        let path = ModPath::from_segments(
+            PathKind::DollarCrate(k),
+            name.split("::").map(Name::new_root),
+        );
+        let def = crate_def_map(db, k)
+            .root_module_id()
+            .resolver(db)
+            .resolve_path_as_macro_def(db, &path, None)?;
+        self.macro_definition(def)
+    }
+
+    pub(crate) fn macro_at(&self, at: &Location, name: &str) -> Option<Location> {
+        let db: &Db = &self.scope.db;
+        self.observe(0, name, at, Some(Namespace::Macro));
+        let path = import_path(db, name, at.edition)?;
+        let scope = self
+            .scope
+            .context(
+                self.scope.positions.model(at.range()),
+                &Name::new_root(name.rsplit("::").next()?),
+            )
+            .and_then(|v| v.0);
+        let resolver = resolver_for_scope(db, self.scope.owner?, scope);
+        self.macro_definition(resolver.resolve_path_as_macro_def(db, &path, None)?)
+    }
+
     pub fn binding(
         &self,
         parent: Option<hir_expand::MacroCallId>,
@@ -1118,7 +1169,7 @@ impl CallGraph {
         origin: &Location,
     ) -> Option<(crate::symbol::Binding, Option<hir_expand::MacroCallId>)> {
         use hir_def::resolver::HasResolver;
-        use hir_expand::{HirFileId, MacroDefKind};
+        use hir_expand::HirFileId;
         let db: &Db = &self.scope.db;
         let (_, map) = Body::with_source_map(db, self.scope.owner?);
         let id = if original {
@@ -1177,6 +1228,12 @@ impl CallGraph {
         } else {
             return None;
         };
+        Some((self.macro_definition(def)?.into(), id))
+    }
+
+    fn macro_definition(&self, def: hir_expand::MacroDefId) -> Option<Location> {
+        use hir_expand::MacroDefKind;
+        let db: &Db = &self.scope.db;
         let ast_id = match def.kind {
             MacroDefKind::Declarative(a, _)
             | MacroDefKind::BuiltIn(a, _)
@@ -1197,7 +1254,7 @@ impl CallGraph {
             loc.world = Some(self.world.clone());
             loc.available(&loc.node);
         }
-        Some((loc.into(), id))
+        Some(loc)
     }
 }
 
@@ -1390,6 +1447,7 @@ type StepKey = (usize, String, String, String, Option<Namespace>);
 
 struct Observer<'a> {
     graph: &'a CallGraph,
+    macros: bool,
     steps: std::collections::HashMap<StepKey, Vec<(usize, String)>>,
     entries: std::collections::HashSet<(usize, usize, Option<Namespace>)>,
 }
@@ -1400,9 +1458,10 @@ fn dedup_scopes(scopes: &mut Vec<(usize, String)>) {
 }
 
 impl<'a> Observer<'a> {
-    fn new(graph: &'a CallGraph) -> Self {
+    fn new(graph: &'a CallGraph, namespace: Option<Namespace>) -> Self {
         Self {
             graph,
+            macros: namespace == Some(Namespace::Macro),
             steps: Default::default(),
             entries: Default::default(),
         }
@@ -1425,12 +1484,19 @@ impl<'a> Observer<'a> {
                 .requested
                 .borrow_mut()
                 .insert((inv.owner.clone(), ext.to_owned()));
-        } else if !inv.edges.iter().any(|(alias, _)| alias == ext)
-            && crate::sysroot::CRATES
+        } else if crate::sysroot::CRATES
+            .iter()
+            .any(|(name, _, _)| *name == ext)
+            && !inv
+                .edges
                 .iter()
-                .any(|(name, _, _)| *name == ext)
+                .any(|(alias, id)| alias == ext && self.graph.inventory[*id].owner != ext)
         {
-            self.graph.world.sysroot.set(true);
+            if self.macros {
+                self.graph.world.request_macros();
+            } else {
+                self.graph.world.request_types();
+            }
         }
         inv.edges
             .iter()
@@ -1775,7 +1841,7 @@ impl CallGraph {
             .find_map(ast::Fn::cast)
             .and_then(|f| f.name())
             .map(|n| n.to_string());
-        let mut obs = Observer::new(self);
+        let mut obs = Observer::new(self, namespace);
         if raw == "*" {
             if let Some(f) = local_fn.as_deref() {
                 obs.step(from, &scope_mod, Some(f), "*", namespace);

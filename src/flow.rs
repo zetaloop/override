@@ -469,10 +469,7 @@ pub(crate) enum Container {
 impl Container {
     fn of(source: &Source, location: &Location, macros: &mut Macros, root: &str) -> Result<Self> {
         let ty = return_type(location);
-        if source
-            .world
-            .as_ref()
-            .is_none_or(|w| w.sysroot.replace(true))
+        if source.world.as_ref().is_none_or(|w| w.request_types())
             && macros.load_scope(source, location)?
             && let Some(graph) = macros.graph()
         {

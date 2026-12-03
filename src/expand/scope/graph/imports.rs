@@ -253,7 +253,7 @@ impl CallGraph {
                     && at.available(&n)
                 {
                     if let Some(case) = &at.world {
-                        case.sysroot.set(true);
+                        case.request_types();
                     }
                     if sema
                         .resolve_derive_macro(&meta)
