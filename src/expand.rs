@@ -21,6 +21,8 @@ mod builtin;
 pub(crate) mod cargo;
 mod project;
 mod scope;
+#[cfg(feature = "build")]
+pub(crate) use scope::Model;
 pub(crate) use scope::{CallGraph, Scope, Session};
 
 const INPUT: u32 = 0;

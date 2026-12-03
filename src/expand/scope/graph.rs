@@ -18,7 +18,26 @@ pub(crate) struct File {
 type RootKey = (String, VfsPath, base_db::TargetKind, ra_ap_syntax::Edition);
 
 #[derive(Clone, Default)]
-pub(crate) struct Session(std::rc::Rc<std::cell::RefCell<SessionState>>);
+pub(crate) struct Session {
+    model: Model,
+    #[cfg(feature = "build")]
+    parsed: std::rc::Rc<std::cell::RefCell<Parsed>>,
+}
+
+#[cfg(feature = "build")]
+type Parsed = std::collections::HashMap<
+    (std::path::PathBuf, ra_ap_syntax::Edition),
+    (std::rc::Rc<str>, SyntaxNode),
+>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Model(Arc<std::sync::Mutex<SessionState>>);
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Model")
+    }
+}
 
 #[derive(Default)]
 struct SessionState {
@@ -27,17 +46,12 @@ struct SessionState {
     cwd: Option<Arc<base_db::AbsPathBuf>>,
     ws: Option<Arc<CrateWorkspaceData>>,
     next_file: u32,
-    files: std::collections::HashMap<(SourceRootId, VfsPath), (FileId, std::rc::Rc<str>)>,
+    files: std::collections::HashMap<(SourceRootId, VfsPath), (FileId, Arc<str>)>,
     roots: Vec<(RootKey, Vec<FileId>)>,
-    #[cfg(feature = "build")]
-    parsed: std::collections::HashMap<
-        (std::path::PathBuf, ra_ap_syntax::Edition),
-        (std::rc::Rc<str>, SyntaxNode),
-    >,
 }
 
 pub(super) struct Lease {
-    session: Option<Session>,
+    session: Option<Model>,
     db: Option<Db>,
 }
 
@@ -70,7 +84,7 @@ impl Drop for Lease {
     }
 }
 
-impl Session {
+impl Model {
     fn init_db() -> Db {
         let mut db = Db::default();
         base_db::set_all_crates_with_durability(&mut db, [], Durability::HIGH);
@@ -82,28 +96,40 @@ impl Session {
     }
 
     fn release(&self, db: Db) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.0.lock().unwrap();
         state.db = Some(db);
         state.busy = false;
     }
+}
 
-    #[cfg(feature = "build")]
+#[cfg(feature = "build")]
+impl From<Model> for Session {
+    fn from(model: Model) -> Self {
+        Self {
+            model,
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(feature = "build")]
+impl Session {
     pub fn parse(
         &self,
         path: &std::path::Path,
         edition: ra_ap_syntax::Edition,
         raw: String,
     ) -> (std::rc::Rc<str>, SyntaxNode) {
-        let mut state = self.0.borrow_mut();
+        let mut parsed = self.parsed.borrow_mut();
         let key = (path.to_path_buf(), edition);
-        if let Some((old_text, node)) = state.parsed.get(&key)
+        if let Some((old_text, node)) = parsed.get(&key)
             && old_text.as_ref() == raw.as_str()
         {
             return (old_text.clone(), node.clone());
         }
         let node = ra_ap_syntax::SourceFile::parse(&raw, edition).syntax_node();
         let rc: std::rc::Rc<str> = raw.into();
-        state.parsed.insert(key, (rc.clone(), node.clone()));
+        parsed.insert(key, (rc.clone(), node.clone()));
         (rc, node)
     }
 }
@@ -794,11 +820,19 @@ impl CallGraph {
                     .map(|(j, &(n, _, _))| (n.into(), base + j)),
             );
         }
-        let shared = (!source.session.0.borrow().busy).then(|| source.session.clone());
+        let shared = {
+            let mut state = source.session.model.0.lock().unwrap();
+            if state.busy {
+                None
+            } else {
+                state.busy = true;
+                Some(source.session.model.clone())
+            }
+        };
         let active = shared.clone().unwrap_or_default();
         let (mut db, ws, cwd) = {
-            let mut state = active.0.borrow_mut();
-            let raw_db = state.db.take().unwrap_or_else(Session::init_db);
+            let mut state = active.0.lock().unwrap();
+            let raw_db = state.db.take().unwrap_or_else(Model::init_db);
             if state.ws.is_none() {
                 state.ws = Some(Arc::new(CrateWorkspaceData {
                     target: Err("virtual crate".into()),
@@ -808,11 +842,12 @@ impl CallGraph {
             if state.cwd.is_none() {
                 let Ok(dir) = std::env::current_dir() else {
                     state.db = Some(raw_db);
+                    state.busy = false;
                     return None;
                 };
                 state.cwd = Some(Arc::new(base_db::AbsPathBuf::assert_utf8(dir)));
             }
-            state.busy = shared.is_some();
+
             (
                 Lease {
                     session: shared,
@@ -831,7 +866,7 @@ impl CallGraph {
         let mut roots_dirty = false;
         let mut missing_root = false;
         {
-            let mut state = active.0.borrow_mut();
+            let mut state = active.0.lock().unwrap();
             for (idx, unit) in units.iter().enumerate() {
                 let edition = unit.edition;
                 let library = idx.checked_sub(base).map(|i| crate::sysroot::CRATES[i].2);
@@ -862,21 +897,22 @@ impl CallGraph {
                 let registered = root.is_some();
                 let mut loaded = std::collections::HashSet::new();
                 let mut dirty_texts = Vec::new();
-                let mut register = |p: &VfsPath, text: std::rc::Rc<str>, input: Option<&File>| {
+                let mut register = |p: &VfsPath, text: &str, input: Option<&File>| {
                     if !loaded.insert(p.clone()) {
                         return;
                     }
                     let key = (root_id, p.clone());
                     let id = if let Some((existing, old)) = state.files.get_mut(&key) {
                         let fid = *existing;
-                        if old.as_ref() != text.as_ref() {
-                            *old = text.clone();
-                            dirty_texts.push((fid, text));
+                        if old.as_ref() != text {
+                            *old = text.into();
+                            dirty_texts.push((fid, old.clone()));
                         }
                         fid
                     } else {
                         let fid = FileId::from_raw(state.next_file);
                         state.next_file += 1;
+                        let text = Arc::<str>::from(text);
                         state.files.insert(key, (fid, text.clone()));
                         db.set_file_source_root_with_durability(fid, root_id, durability);
                         dirty_texts.push((fid, text));
@@ -906,15 +942,11 @@ impl CallGraph {
                         .text
                         .clone()
                         .unwrap_or_else(|| file.syntax.to_string().into());
-                    register(&file.path, text, Some(file));
+                    register(&file.path, &text, Some(file));
                 }
                 if !registered && let Some(files) = library {
                     for &(path, text) in files {
-                        register(
-                            &VfsPath::new_virtual_path(format!("/{path}")),
-                            text.into(),
-                            None,
-                        );
+                        register(&VfsPath::new_virtual_path(format!("/{path}")), text, None);
                     }
                 }
                 if !registered && state.roots[root_idx].1 != unit_fids {

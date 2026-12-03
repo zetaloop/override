@@ -204,7 +204,7 @@ impl Package {
         }
         Ok(Sources {
             target: None,
-            session: Default::default(),
+            session: crate::expand::Session::from(self.model.clone()),
             package: self.clone(),
             directory: destination,
             edition: self.edition()?,

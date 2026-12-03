@@ -31,6 +31,8 @@ use triomphe::Arc;
 mod graph;
 mod inputs;
 mod render;
+#[cfg(feature = "build")]
+pub(crate) use graph::Model;
 pub(crate) use graph::{CallGraph, Session};
 #[cfg(feature = "build")]
 pub(super) use graph::{File, Unit};
