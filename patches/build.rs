@@ -121,6 +121,19 @@ fn interfaces(library: &Path, out: &Path) -> Result<()> {
     Ok(fs::write(out.join("sysroot.rs"), catalog)?)
 }
 
+fn requires_test(predicate: ast::CfgPredicate) -> bool {
+    match predicate {
+        ast::CfgPredicate::CfgAtom(a) => {
+            a.eq_token().is_none() && a.ident_token().is_some_and(|name| name.text() == "test")
+        }
+        ast::CfgPredicate::CfgComposite(c) => match c.keyword().as_ref().map(|k| k.text()) {
+            Some("all") => c.cfg_predicates().any(requires_test),
+            Some("any") => c.cfg_predicates().all(requires_test),
+            _ => false,
+        },
+    }
+}
+
 fn interface(root: SyntaxNode) -> String {
     let mut output = String::new();
     let mut walk = root.preorder_with_tokens();
@@ -137,11 +150,13 @@ fn interface(root: SyntaxNode) -> String {
                 output.push_str("{}");
                 walk.skip_subtree();
             } else if n.kind() == SyntaxKind::DOC_COMMENT
-                || ast::Attr::cast(n.clone())
-                    .is_some_and(|attr| attr.simple_name().as_deref() == Some("doc"))
+                || ast::Attr::cast(n.clone()).is_some_and(|attr| {
+                    attr.simple_name().as_deref() == Some("doc")
+                        || matches!(attr.meta(), Some(ast::Meta::CfgAttrMeta(m)) if m.cfg_predicate().is_some_and(requires_test))
+                })
                 || (ast::Item::can_cast(n.kind()) || SourceFile::can_cast(n.kind()))
                     && n.children().filter_map(ast::Attr::cast).any(|a| {
-                        matches!(a.meta(), Some(ast::Meta::CfgMeta(c)) if c.cfg_predicate().is_some_and(|p|p.syntax().text()=="test"))
+                        matches!(a.meta(), Some(ast::Meta::CfgMeta(m)) if m.cfg_predicate().is_some_and(requires_test))
                     })
             {
                 walk.skip_subtree();
