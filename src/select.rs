@@ -581,7 +581,7 @@ impl Matcher {
             Self::Binding(name) => ast::IdentPat::cast(node.clone())
                 .and_then(|binding| binding.name())
                 .is_some_and(|binding| binding.text() == name),
-            Self::Macro(expected) => ast::MacroCall::cast(node.clone())
+            Self::Macro(expected) => macro_call(node)
                 .and_then(|call| call.path())
                 .is_some_and(|path| resolve::matches_path(&path, expected)),
             Self::Variant(name) => ast::Variant::cast(node.clone())
@@ -597,6 +597,21 @@ impl Matcher {
                 })
             }
         }
+    }
+}
+
+pub(crate) fn macro_call(node: &SyntaxNode) -> Option<ast::MacroCall> {
+    let wrapped = |kind| {
+        matches!(
+            kind,
+            SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_PAT | SyntaxKind::MACRO_TYPE
+        )
+    };
+    if wrapped(node.kind()) {
+        node.children().find_map(ast::MacroCall::cast)
+    } else {
+        ast::MacroCall::cast(node.clone())
+            .filter(|_| !node.parent().is_some_and(|p| wrapped(p.kind())))
     }
 }
 

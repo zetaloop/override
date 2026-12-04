@@ -826,7 +826,7 @@ impl Selected<'_> {
                 editor.replace(node, replacement.syntax());
             } else if ast::IdentPat::can_cast(node.kind()) {
                 replace_pattern(editor, node, fragment::pattern(target, edition)?);
-            } else if let Some(call) = ast::MacroCall::cast(node.clone()) {
+            } else if let Some(call) = crate::select::macro_call(node) {
                 editor.replace(
                     call.path().ok_or("macro has no path")?.syntax(),
                     path.syntax(),
