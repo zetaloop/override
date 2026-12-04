@@ -1,22 +1,16 @@
-use std::collections::HashSet;
-
 use ra_ap_syntax::{
     AstNode, Edition, ast,
-    ast::{HasArgList, HasGenericArgs, HasName},
+    ast::{HasArgList, HasGenericArgs},
 };
 
-use crate::{
-    Result, fragment,
-    source::Location,
-    symbol::{self, Binding, Namespace},
-};
+use crate::{Result, fragment, source::Location};
 
-use super::{ident, path_name};
+use super::ident;
 
 #[derive(Clone)]
 pub(crate) struct Target {
     owner: ast::Type,
-    trait_: Option<ast::Path>,
+    pub(crate) trait_: Option<ast::Path>,
     name: String,
 }
 
@@ -65,18 +59,6 @@ impl Target {
                 self.name
             )),
         )
-    }
-
-    pub fn trait_import<'a>(
-        &self,
-        defs: &[Location],
-        at: &'a Location,
-        parents: impl Iterator<Item = &'a Location> + Clone,
-        imports: &[(Location, ast::UseTree)],
-    ) -> Option<(Binding, String)> {
-        let p = self.trait_.as_ref()?;
-        let scopes = std::iter::once(at).chain(parents);
-        trait_binding(defs, scopes.clone().last()?, p, scopes, imports)
     }
 
     pub fn parse(path: &str, name: &str, edition: Edition) -> Result<Self> {
@@ -131,34 +113,30 @@ pub(crate) fn associated_call(
             source,
             &site,
             i.self_ty().ok_or("impl has no self type")?.syntax(),
-            &[],
-        );
+        )?;
         return Ok(if let Some(t) = i.trait_() {
             format!(
                 "<{owner} as {}>::{suffix}",
-                super::type_text(source, &site, t.syntax(), &[])
+                super::type_text(source, &site, t.syntax())?
             )
         } else {
             format!("<{owner}>::{suffix}")
         });
     }
-    let cases =
-        crate::condition::Case::each(&at.conditions, |case| {
-            #[cfg(feature = "build")]
-            if !case.discover(source)? {
-                return Ok(None);
-            }
-            let (source, loc) = source.in_case(at, case);
-            let owner = crate::expand::CallGraph::for_source(&source, &loc)?
-                .and_then(|g| g.qualifier(&loc));
-            if owner.is_none() {
+    let cases = crate::condition::Case::each(&at.conditions, |case| {
+        #[cfg(feature = "build")]
+        if !case.discover(source)? {
+            return Ok(None);
+        }
+        let (source, loc) = source.in_case(at, case);
+        let owner = crate::expand::CallGraph::for_source(&source, &loc)?
+            .and_then(|g| g.qualifier(&loc))
+            .ok_or_else(|| {
                 case.request_types();
-            }
-            owner.map(|s|Some((case.caller_facts(),s))).ok_or_else(|| {
-            format!("cannot resolve the receiver of `{call}`; bind the method to its owning type")
-                .into()
-        })
-        })?;
+                format!("cannot resolve the receiver of `{call}`; bind its owning type")
+            })?;
+        Ok(Some((case.caller_facts(), owner)))
+    })?;
     let rows = cases.into_iter().filter_map(|(_, p)| p).collect::<Vec<_>>();
     let mut names = rows.iter().map(|(_, s)| s).collect::<Vec<_>>();
     names.sort_unstable();
@@ -168,46 +146,14 @@ pub(crate) fn associated_call(
     }
     let mut blocks = Vec::new();
     for owner in names {
-        let guard=crate::condition::guard(rows.iter().map(|(facts,s)|(facts, s==owner))).ok_or_else(||format!("`{call}` has no common method path in its targets; bind the method to its owning type"))?;
+        let facts = rows.iter().map(|(facts, s)| (facts, s == owner));
+        let guard = crate::condition::guard(facts).ok_or_else(|| {
+            format!("`{call}` has no common method path across targets; bind its owning type")
+        })?;
         blocks.push(format!("#[cfg({guard})] {{ {owner}::{suffix} }}"));
     }
     if blocks.is_empty() {
         return Err("receiver has no active declaration".into());
     }
     Ok(format!("{{ {} }}", blocks.join(" ")))
-}
-
-fn trait_binding<'a>(
-    defs: &[Location],
-    context: &Location,
-    path: &ast::Path,
-    scopes: impl Iterator<Item = &'a Location>,
-    imports: &[(Location, ast::UseTree)],
-) -> Option<(Binding, String)> {
-    let bindings = symbol::lookup(
-        defs,
-        context,
-        &path_name(path),
-        Some(Namespace::Type),
-        &mut HashSet::new(),
-    );
-    let [target] = bindings.as_slice() else {
-        return None;
-    };
-    let name = if target.unresolved.is_none() {
-        ast::Trait::cast(target.declaration.node.clone())?
-            .name()?
-            .to_string()
-    } else {
-        path.segment()?.name_ref()?.to_string()
-    };
-    let mut scopes = scopes;
-    let binding = scopes
-        .find_map(|at| symbol::in_scope_trait(defs, at, target, &name))
-        .or_else(|| {
-            imports
-                .iter()
-                .find_map(|(at, tree)| symbol::via_import(defs, at, tree, target, &name))
-        })?;
-    Some((binding, name))
 }

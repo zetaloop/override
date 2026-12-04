@@ -482,18 +482,7 @@ impl CallGraph {
         def: hir::ModuleDef,
         at: &Location,
     ) -> Option<Location> {
-        let src = match def {
-            hir::ModuleDef::Module(m) => m.declaration_source(sema.db)?.map(|m| m.syntax().clone()),
-            hir::ModuleDef::Function(f) => sema.source(f)?.map(|f| f.syntax().clone()),
-            hir::ModuleDef::Adt(a) => sema.source(a)?.map(|a| a.syntax().clone()),
-            hir::ModuleDef::EnumVariant(v) => sema.source(v)?.map(|v| v.syntax().clone()),
-            hir::ModuleDef::Trait(t) => sema.source(t)?.map(|t| t.syntax().clone()),
-            hir::ModuleDef::TypeAlias(a) => sema.source(a)?.map(|a| a.syntax().clone()),
-            hir::ModuleDef::Const(c) => sema.source(c)?.map(|c| c.syntax().clone()),
-            hir::ModuleDef::Static(s) => sema.source(s)?.map(|s| s.syntax().clone()),
-            hir::ModuleDef::Macro(m) => sema.source(m)?.map(|m| m.syntax().clone()),
-            _ => return None,
-        };
+        let src = super::definition_source(sema, def)?;
         self.source_location(src, def.module(sema.db)?.krate(sema.db), at)
     }
 
@@ -655,6 +644,106 @@ impl CallGraph {
         .unwrap_or_default()
     }
 
+    pub(crate) fn type_path(&self, context: &Location, path: &ast::Path) -> Option<String> {
+        use hir_def::find_path::PrefixKind;
+        let db: &Db = &self.scope.db;
+        let sema = hir::Semantics::new(db);
+        hir::attach_db(db, || {
+            let id = if context.file_root() == &self.scope.original {
+                self.caller
+            } else {
+                let (&f, _) = self
+                    .files
+                    .iter()
+                    .find(|(_, (_, root))| root == context.file_root())?;
+                base_db::EditionedFileId::new(db, f, context.edition)
+            };
+            let root = sema.parse(id).syntax().clone();
+            let r = if id == self.caller {
+                self.scope
+                    .positions
+                    .model(path.syntax().text_range() + context.offset())
+            } else {
+                path.syntax().text_range()
+            };
+            let p = super::at_range::<ast::Path>(&root, r)?;
+            self.observe_paths(context, path.syntax());
+            let scope = sema.scope(p.syntax())?;
+            let hir::PathResolution::Def(d) = sema.resolve_path(&p)? else {
+                return None;
+            };
+            if matches!(d, hir::ModuleDef::BuiltinType(_)) {
+                return None;
+            }
+            if let Some(loc) = self.definition(&sema, d, context)
+                && loc
+                    .ancestors()
+                    .iter()
+                    .any(|n| ast::StmtList::can_cast(n.kind()))
+            {
+                return None;
+            }
+            let m = scope.module();
+            m.find_use_path(
+                db,
+                d,
+                PrefixKind::ByCrate,
+                super::render::config(db, m.into()),
+            )
+            .map(|p| p.display(db, context.edition).to_string())
+        })
+    }
+
+    pub(crate) fn pattern_binding(&self, at: &Location) -> Option<bool> {
+        let db: &Db = &self.scope.db;
+        let sema = hir::Semantics::new(db);
+        let root = sema.parse_or_expand(self.scope.file);
+        let pat = super::in_source::<ast::IdentPat>(
+            &sema,
+            &root,
+            self.scope.positions.model(at.range()),
+        )?;
+        self.observe(0, pat.name()?.text(), at, Some(Namespace::Value));
+        hir::attach_db(db, || Some(sema.resolve_bind_pat_to_const(&pat).is_none()))
+    }
+    pub(crate) fn declares_type(&self, at: &Location, name: &str) -> bool {
+        let db: &Db = &self.scope.db;
+        let sema = hir::Semantics::new(db);
+        let tree = sema.parse_or_expand(self.scope.file);
+        let r = self.scope.positions.model(at.range());
+        self.observe(0, name, at, Some(Namespace::Type));
+        let lookup = || {
+            let n = tree
+                .covering_element(r)
+                .ancestors()
+                .find(|n| n.text_range() == r && n.kind() == at.node.kind())?;
+            let module = if let Some(block) = ast::StmtList::cast(n.clone()) {
+                let body = Body::of(db, self.scope.owner?);
+                let range = block.syntax().parent()?.text_range();
+                body.blocks(db)
+                    .find(|(id, _)| id.ast_id(db).to_node(db).syntax().text_range() == range)?
+                    .1
+                    .root_module_id()
+            } else {
+                let node = n
+                    .parent()
+                    .filter(|p| ast::Module::can_cast(p.kind()))
+                    .and_then(ast::Module::cast);
+                if let Some(m) = node {
+                    sema.to_def(&m)?.into()
+                } else {
+                    sema.scope(&n)?.module().into()
+                }
+            };
+            let id = Name::new_root(crate::resolve::ident(name));
+            let item = module.def_map(db)[module].scope.get(&id).types?;
+            Some(!matches!(
+                item.import.and_then(|i| i.import_or_glob()),
+                Some(ImportOrGlob::Glob(_))
+            ))
+        };
+        lookup().unwrap_or(false)
+    }
     pub(crate) fn path_declaration(&self, at: &Location) -> Option<Location> {
         let db: &Db = &self.scope.db;
         hir::attach_db(db, || {
@@ -1167,7 +1256,7 @@ impl CallGraph {
         original: bool,
         call: &ast::MacroCall,
         origin: &Location,
-    ) -> Option<(crate::symbol::Binding, Option<hir_expand::MacroCallId>)> {
+    ) -> Option<(Location, Option<hir_expand::MacroCallId>)> {
         use hir_def::resolver::HasResolver;
         use hir_expand::HirFileId;
         let db: &Db = &self.scope.db;
@@ -1228,7 +1317,7 @@ impl CallGraph {
         } else {
             return None;
         };
-        Some((self.macro_definition(def)?.into(), id))
+        Some((self.macro_definition(def)?, id))
     }
 
     fn macro_definition(&self, def: hir_expand::MacroDefId) -> Option<Location> {
@@ -1240,9 +1329,18 @@ impl CallGraph {
             | MacroDefKind::BuiltInEager(a, _) => a,
             _ => return None,
         };
-        let decl = ast_id.to_node(db);
         let index = self.crates.iter().position(|c| *c == def.krate)?;
-        let mut loc = Location::root(ast_id.file_id.parse_or_expand(db), def.edition)
+        let node = ast_id.to_node(db);
+        let actual = (ast_id.file_id.file_id() == Some(self.caller))
+            .then(|| {
+                super::at_range::<ast::Macro>(
+                    &self.scope.original,
+                    self.scope.positions.source(node.syntax().text_range())?,
+                )
+            })
+            .flatten();
+        let decl = actual.unwrap_or(node);
+        let mut loc = Location::root(decl.syntax().ancestors().last()?, def.edition)
             .at(decl.syntax().clone());
         loc.krate = self.inventory[index].owner.clone();
         loc.module = self
@@ -1798,40 +1896,6 @@ impl<'a> Observer<'a> {
 }
 
 impl CallGraph {
-    pub(crate) fn excludes_macro_globs(
-        &self,
-        at: &Location,
-        name: &str,
-        globs: &[ast::UseTree],
-    ) -> bool {
-        self.scope.owner.is_some_and(|owner| {
-            let db: &Db = &self.scope.db;
-            let name_id = Name::new_root(crate::resolve::ident(name));
-            let scope = self
-                .scope
-                .context(self.scope.positions.model(at.range()), &name_id)
-                .and_then(|(s, _)| s);
-            let resolver = resolver_for_scope(db, owner, scope);
-            globs.iter().all(|u| {
-                let target = crate::symbol::import_target(u);
-                self.observe(0, &format!("{target}::{name}"), at, Some(Namespace::Macro));
-                let Some(p) = import_path(db, &target, at.edition) else {
-                    return false;
-                };
-                match resolver.resolve_module_path_in_items(db, &p).take_types() {
-                    Some(ModuleDefId::ModuleId(m)) => m.def_map(db)[m]
-                        .scope
-                        .get(&name_id)
-                        .filter_visibility(|v| resolver.is_visible(db, v))
-                        .macros
-                        .is_none(),
-                    Some(ModuleDefId::AdtId(AdtId::EnumId(_))) => true,
-                    _ => false,
-                }
-            })
-        })
-    }
-
     fn observe(&self, from: usize, raw: &str, origin: &Location, namespace: Option<Namespace>) {
         use ast::HasName;
         let scope_mod = crate::resolve::module_path(origin);

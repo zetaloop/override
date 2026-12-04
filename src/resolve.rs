@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ra_ap_syntax::{
     AstNode, Edition, SyntaxKind, SyntaxNode, ast,
     ast::{HasGenericArgs, HasGenericParams, HasName},
@@ -9,7 +7,6 @@ use crate::{
     Result, Source, fragment,
     select::{Parameter, arguments},
     source::Location,
-    symbol::{self, Namespace},
 };
 
 pub(crate) mod method;
@@ -206,14 +203,6 @@ pub(crate) fn binding_owner(node: &SyntaxNode) -> SyntaxNode {
         .unwrap_or_else(|| node.clone())
 }
 
-pub(crate) fn declarations(source: &Source) -> Vec<(String, Location)> {
-    source
-        .roots()
-        .flat_map(|root| root.descendants())
-        .map(|location| (location.module.clone(), location))
-        .collect()
-}
-
 pub(crate) fn types_equal(
     source: &Source,
     at: &Location,
@@ -342,47 +331,6 @@ pub(crate) fn import_path(tree: &ast::UseTree) -> String {
     parts.join("::").trim_end_matches("::self").to_owned()
 }
 
-fn use_names(tree: &ast::UseTree, prefix: &str, output: &mut Vec<(String, String)>) {
-    let path = tree.path().map(|path| path_name(&path)).unwrap_or_default();
-    let path = [prefix, &path]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("::");
-    if let Some(list) = tree.use_tree_list() {
-        for child in list.use_trees() {
-            use_names(&child, &path, output);
-        }
-    } else {
-        let path = path.strip_suffix("::self").unwrap_or(&path).to_owned();
-        let name = tree
-            .rename()
-            .and_then(|rename| rename.name())
-            .map(|name| name.text().to_string())
-            .unwrap_or_else(|| {
-                if tree.star_token().is_some() {
-                    "*".to_owned()
-                } else {
-                    path.rsplit("::").next().unwrap_or("").to_owned()
-                }
-            });
-        output.push((name, path));
-    }
-}
-
-pub(crate) fn imports(location: &Location) -> Vec<(String, String)> {
-    let ancestors = location.ancestors();
-    let mut output = Vec::new();
-    for ancestor in &ancestors {
-        for import in ancestor.children().filter_map(ast::Use::cast) {
-            if let Some(tree) = import.use_tree() {
-                use_names(&tree, "", &mut output);
-            }
-        }
-    }
-    output
-}
-
 pub(crate) fn module_path(location: &Location) -> String {
     let mut names = location
         .ancestors()
@@ -445,136 +393,49 @@ pub(crate) fn expected_type(location: &Location) -> Option<ast::Type> {
     }
 }
 
-pub(crate) fn type_text(
-    source: &Source,
-    context: &Location,
-    node: &SyntaxNode,
-    substitutions: &[(String, String)],
-) -> String {
-    let imports = imports(context);
-    let definitions = declarations(source)
-        .into_iter()
-        .map(|(_, at)| at)
-        .collect::<Vec<_>>();
-    let generics = context
-        .ancestors()
-        .into_iter()
-        .flat_map(|node| node.children().collect::<Vec<_>>())
-        .filter_map(ast::GenericParamList::cast)
-        .flat_map(|list| list.generic_params().collect::<Vec<_>>())
-        .filter_map(|parameter| parameter.syntax().children().find_map(ast::Name::cast))
-        .map(|name| name.text().to_owned())
-        .collect::<HashSet<_>>();
-    let relatives = node
+pub(crate) fn type_text(source: &Source, context: &Location, node: &SyntaxNode) -> Result<String> {
+    let mut text = node.to_string();
+    if node.ancestors().last().as_ref() != Some(&context.root) {
+        return Ok(text);
+    }
+    let Some(graph) = crate::expand::CallGraph::for_source(source, context)? else {
+        return Ok(text);
+    };
+    let mut edits = Vec::new();
+    for mut path in node
         .descendants()
         .filter_map(ast::Path::cast)
-        .filter(|path| {
-            path.segments().all(|segment| {
-                matches!(
-                    segment
-                        .name_ref()
-                        .map(|name| name.text().to_owned())
-                        .as_deref(),
-                    Some("self" | "super")
-                )
-            }) && !path
-                .syntax()
-                .parent()
-                .and_then(ast::Path::cast)
-                .is_some_and(|parent| {
-                    parent
-                        .segment()
-                        .and_then(|segment| segment.name_ref())
-                        .is_some_and(|name| matches!(name.text(), "self" | "super"))
-                })
-        })
-        .map(|path| {
-            let prefix = absolute(&format!("{}::", path_name(&path)), &module_path(context));
-            (
-                path.syntax().text_range(),
-                format!("crate::{prefix}").trim_end_matches("::").to_owned(),
-            )
-        })
-        .collect::<Vec<_>>();
-    node.descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .map(|token| {
-            if let Some((range, text)) = relatives
-                .iter()
-                .find(|(range, _)| range.contains_range(token.text_range()))
-            {
-                return if range.start() == token.text_range().start() {
-                    text.clone()
-                } else {
-                    String::new()
-                };
-            }
-            let name = token.text();
-            let segment = token
-                .parent()
-                .and_then(|node| node.parent())
-                .and_then(ast::PathSegment::cast);
-            let head = segment
-                .as_ref()
-                .is_some_and(|segment| segment.parent_path().qualifier().is_none());
-            let lifetime = token
-                .parent()
-                .is_some_and(|node| ast::Lifetime::can_cast(node.kind()));
-            if (head || lifetime)
-                && let Some((_, value)) = substitutions
-                    .iter()
-                    .find(|(parameter, _)| parameter == name)
-            {
-                return if head
-                    && segment.is_some_and(|segment| {
-                        segment
-                            .parent_path()
-                            .syntax()
-                            .parent()
-                            .is_some_and(|parent| ast::Path::can_cast(parent.kind()))
-                    }) {
-                    format!("<{value}>")
-                } else {
-                    value.clone()
-                };
-            }
-            if !head || generics.contains(name) || name == "Self" {
-                return name.to_owned();
-            }
-            let bindings = symbol::lookup(
-                &definitions,
-                context,
-                name,
-                Some(Namespace::Type),
-                &mut HashSet::new(),
-            );
-            if let [b] = bindings.as_slice()
-                && b.unresolved.is_none()
-            {
-                let declaration = &b.declaration;
-                if declaration
-                    .node
-                    .ancestors()
-                    .any(|node| ast::StmtList::can_cast(node.kind()))
-                {
-                    return name.to_owned();
-                }
-                let full = [declaration.module.clone(), qualified(declaration)]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("::");
-                return format!("crate::{full}");
-            }
-            if let Some((_, target)) = imports.iter().find(|(alias, _)| alias == name) {
-                if target.starts_with("self::") || target.starts_with("super::") {
-                    return format!("crate::{}", absolute(target, &module_path(context)));
-                }
-                return target.clone();
-            }
-            name.to_owned()
-        })
-        .collect()
+        .filter(|p| p.qualifier().is_none())
+    {
+        while let Some(parent) = path
+            .parent_path()
+            .filter(|p| p.segment().and_then(|s| s.kind()) == Some(ast::PathSegmentKind::SuperKw))
+        {
+            path = parent;
+        }
+        let Some(segment) = path.segment() else {
+            continue;
+        };
+        let Some(name) = segment.name_ref() else {
+            continue;
+        };
+        if name.text() == "Self" {
+            continue;
+        }
+        if let Some(value) = graph.type_path(context, &path) {
+            edits.push((
+                ra_ap_syntax::TextRange::new(
+                    path.syntax().text_range().start(),
+                    name.syntax().text_range().end(),
+                ) - node.text_range().start(),
+                value,
+            ));
+        }
+    }
+    for (r, s) in edits.into_iter().rev() {
+        text.replace_range(std::ops::Range::<usize>::from(r), &s);
+    }
+    Ok(text)
 }
 
 pub(crate) fn call_declaration(

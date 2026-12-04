@@ -7,7 +7,7 @@ use base_db::{
     SourceRootInput, TargetKind, VfsPath,
 };
 use hir_def::{
-    AdtId, AssocItemId, DefWithBodyId, Lookup, ModuleDefId,
+    AssocItemId, DefWithBodyId, Lookup, ModuleDefId,
     expr_store::{
         Body, HygieneId,
         path::Path,
@@ -120,6 +120,24 @@ pub(crate) struct Scope {
     owner: Option<DefWithBodyId>,
     file: hir_expand::HirFileId,
     expressions: Vec<(TextRange, ExprId)>,
+}
+
+fn definition_source(
+    sema: &hir::Semantics<'_, Db>,
+    def: hir::ModuleDef,
+) -> Option<InFile<SyntaxNode>> {
+    Some(match def {
+        hir::ModuleDef::Module(m) => m.declaration_source(sema.db)?.map(|m| m.syntax().clone()),
+        hir::ModuleDef::Function(f) => sema.source(f)?.map(|f| f.syntax().clone()),
+        hir::ModuleDef::Adt(a) => sema.source(a)?.map(|a| a.syntax().clone()),
+        hir::ModuleDef::EnumVariant(v) => sema.source(v)?.map(|v| v.syntax().clone()),
+        hir::ModuleDef::Trait(t) => sema.source(t)?.map(|t| t.syntax().clone()),
+        hir::ModuleDef::TypeAlias(a) => sema.source(a)?.map(|a| a.syntax().clone()),
+        hir::ModuleDef::Const(c) => sema.source(c)?.map(|c| c.syntax().clone()),
+        hir::ModuleDef::Static(s) => sema.source(s)?.map(|s| s.syntax().clone()),
+        hir::ModuleDef::Macro(m) => sema.source(m)?.map(|m| m.syntax().clone()),
+        _ => return None,
+    })
 }
 
 fn at_range<N: AstNode>(root: &SyntaxNode, range: TextRange) -> Option<N> {
@@ -559,7 +577,8 @@ impl Scope {
                     && let Some(path) = p.path()
                     && let Some(actual_path) =
                         at_range(&syntax, self.positions.model(path.syntax().text_range()))
-                    && matches!(sema.resolve_path(&actual_path),Some(hir::PathResolution::Def(hir::ModuleDef::Adt(hir::Adt::Enum(e)))) if e==actual)
+                    && sema.resolve_path(&actual_path)
+                        == Some(hir::PathResolution::Def(actual.into()))
                     && let Some(arg) = path.segment()?.generic_arg_list()?.generic_args().nth(i)
                     && let ast::GenericArg::TypeArg(arg) = arg
                     && let Some(t) = at_range::<ast::Type>(
@@ -757,25 +776,6 @@ impl Scope {
         None
     }
 
-    pub fn macro_declaration(&self, range: TextRange) -> Option<TextRange> {
-        let db: &Db = &self.db;
-        let source = self.file.original_file_respecting_includes(db);
-        let syntax = source.parse(db).syntax_node();
-        let range = self.positions.model(range);
-        if !syntax.text_range().contains_range(range) {
-            return None;
-        }
-        let call = syntax
-            .covering_element(range)
-            .ancestors()
-            .find_map(ast::MacroCall::cast)?;
-        let id = self.call_id(&call)?;
-        let def = id.loc(db).def.ast_id();
-        let file = def.either(|a| a.file_id, |a| a.file_id);
-        let original = file.original_call_node(db)?;
-        (original.file_id == source).then(|| self.positions.source(original.value.text_range()))?
-    }
-
     fn source_call(&self, call: &ast::MacroCall) -> Option<ast::MacroCall> {
         if self.positions.is_empty() {
             return Some(call.clone());
@@ -833,63 +833,26 @@ impl Scope {
         }
     }
 
-    pub fn imports(&self, range: TextRange, name: &str) -> Vec<(TextRange, ast::UseTree)> {
-        let Some(owner) = self.owner else {
-            return Vec::new();
-        };
-        let range = self.positions.model(range);
-        self.observe(range, name, true);
-        let db: &Db = &self.db;
-        let Some((scope, _)) = self.context(range, &Name::new_root(name)) else {
-            return Vec::new();
-        };
-        let scopes = ExprScopes::of(db, owner);
-        let krate = resolver_for_scope(db, owner, scope).krate();
-        let mut found = Vec::new();
-        for block in scopes.scope_chain(scope).filter_map(|s| scopes.block(s)) {
-            let map = block_def_map(db, block);
-            for id in map[map.root_module_id()].scope.all_macro_calls() {
-                let file = hir_expand::HirFileId::from(id);
-                if let Some(origin) = file.original_call_node(db)
-                    && Some(origin.file_id) == self.file.file_id()
-                {
-                    let Some(origin_range) = self.positions.source(origin.value.text_range())
-                    else {
-                        continue;
-                    };
-                    found.extend(
-                        file.parse_or_expand(db)
-                            .children()
-                            .filter_map(ast::Use::cast)
-                            .filter(|u| {
-                                hir_expand::attrs::collect_item_tree_attrs(
-                                    u,
-                                    || krate.cfg_options(db),
-                                    |_, _| std::ops::ControlFlow::<()>::Continue(()),
-                                )
-                                .is_none()
-                            })
-                            .flat_map(|u| u.syntax().descendants().filter_map(ast::UseTree::cast))
-                            .filter(|t| t.use_tree_list().is_none())
-                            .map(|t| (origin_range, t)),
-                    );
-                }
-            }
-        }
-        found
-    }
-
     pub(crate) fn method_import(
         &self,
         macros: &super::Macros,
         view: usize,
         call: &ast::MethodCallExpr,
         at: TextRange,
+        explicit: Option<&crate::resolve::method::Target>,
     ) -> Option<Option<(String, Reference)>> {
         use hir::AsAssocItem;
-        use hir_def::resolver::HasResolver;
         let name = call.name_ref()?;
         let tr = self.in_view(macros, view, call, |sema, c| {
+            if let Some(bound) = explicit {
+                return Some(match &bound.trait_ {
+                    Some(p) => match sema.scope(c.syntax())?.speculative_resolve(p)? {
+                        hir::PathResolution::Def(hir::ModuleDef::Trait(t)) => Some(t),
+                        _ => return None,
+                    },
+                    None => None,
+                });
+            }
             Some(
                 sema.resolve_method_call(&c)?
                     .as_assoc_item(sema.db)?
@@ -897,6 +860,16 @@ impl Scope {
             )
         })?;
         let Some(tr) = tr else { return Some(None) };
+        self.trait_import(tr, at, name.text())
+    }
+
+    fn trait_import(
+        &self,
+        tr: hir::Trait,
+        at: TextRange,
+        name: &str,
+    ) -> Option<Option<(String, Reference)>> {
+        use hir_def::resolver::HasResolver;
         let db: &Db = &self.db;
         let id = hir_def::TraitId::from(tr);
         let owner = self.owner?;
@@ -904,7 +877,7 @@ impl Scope {
             return Some(None);
         }
         let scope = self
-            .context(self.positions.model(at), &Name::new_root(name.text()))?
+            .context(self.positions.model(at), &Name::new_root(name))?
             .0;
         let scopes = ExprScopes::of(db, owner);
         for block in scopes.scope_chain(scope).filter_map(|s| scopes.block(s)) {
@@ -966,7 +939,7 @@ impl Scope {
                         continue;
                     }
                     let path = tree.path()?;
-                    if sema.resolve_path(&path)
+                    if hir::attach_db(db, || sema.resolve_path(&path))
                         == Some(hir::PathResolution::Def(hir::ModuleDef::Trait(tr)))
                     {
                         let origin = file
@@ -1001,11 +974,21 @@ impl Scope {
             ImportOrGlob::Glob(i) => (i.use_, i.idx),
         };
         let src = u.child_source(db);
-        if Some(src.file_id.original_file(db)) != self.file.file_id() {
+        self.import_source(src.file_id, src.value[i].clone())
+    }
+
+    fn import_source(
+        &self,
+        file: hir_expand::HirFileId,
+        mut tree: ast::UseTree,
+    ) -> Option<Reference> {
+        let db: &Db = &self.db;
+        if file.original_file_respecting_includes(db)
+            != self.file.original_file_respecting_includes(db)
+        {
             return None;
         }
-        let mut tree = src.value[i].clone();
-        if !self.positions.is_empty() && src.file_id.file_id() == self.file.file_id() {
+        if !self.positions.is_empty() && file.file_id() == self.file.file_id() {
             tree = at_range(
                 &self.original,
                 self.positions.source(tree.syntax().text_range())?,
@@ -1013,10 +996,8 @@ impl Scope {
         }
         Some(Reference {
             import: Some(tree),
-            expansion: src
-                .file_id
+            expansion: file
                 .original_call_node(db)
-                .filter(|n| Some(n.file_id) == self.file.file_id())
                 .and_then(|n| self.positions.source(n.value.text_range())),
         })
     }
@@ -1025,11 +1006,22 @@ impl Scope {
         let db: &Db = &self.db;
         let body = Body::of(db, self.owner?);
         let scopes = ExprScopes::of(db, self.owner?);
-        let (id,_,exact)=self.expressions.iter().filter_map(|&(r,id)|{
-            if !r.contains_range(at){return None}
-            let exact=matches!(&body[id],Expr::Path(p) if p.mod_path().is_some_and(|p|p.segments()==std::slice::from_ref(name)));
-            Some((id,r.len(),exact))
-        }).min_by_key(|(_,len,exact)|(!exact,*len))?;
+        let (id, _, exact) = self
+            .expressions
+            .iter()
+            .filter_map(|&(r, id)| {
+                if !r.contains_range(at) {
+                    return None;
+                }
+                let exact = match &body[id] {
+                    Expr::Path(p) => p
+                        .mod_path()
+                        .is_some_and(|p| p.segments() == std::slice::from_ref(name)),
+                    _ => false,
+                };
+                Some((id, r.len(), exact))
+            })
+            .min_by_key(|(_, len, exact)| (!exact, *len))?;
         let scope = scopes.scope_for(id);
         let hygiene = if exact {
             body.expr_path_hygiene(id)
@@ -1079,7 +1071,12 @@ impl Scope {
                             .map(|m| InFile::new(file, m)),
                     );
                 } else if macros.exposes_declarations(source, 0, site, &call.value)? {
-                    return Err(format!("cannot resolve declarations from `{}` at {:?} for block-local function `{name}`",call.value,site.range()).into());
+                    let pos = site.range();
+                    return Err(format!(
+                        "cannot resolve `{}` at {pos:?} for block-local function `{name}`",
+                        call.value
+                    )
+                    .into());
                 }
             }
         }
@@ -1101,16 +1098,12 @@ impl Scope {
             .into());
         };
         if let ValueNs::LocalBinding(b) = resolved {
-            let pat = map
-                .patterns_for_binding(b)
-                .iter()
-                .find_map(|&p| map.pat_syntax(p).ok())
-                .ok_or("macro binding has no source position")?;
-            let tree = pat.value.to_node(&pat.file_id.parse_or_expand(db));
-            let range = InFile::new(pat.file_id, tree.syntax())
-                .original_file_range_with_macro_call_input(db)
-                .range;
-            return Ok(scope.positions.source(range).map(|r| ("binding", r)));
+            return Ok(Some((
+                "binding",
+                scope
+                    .binding_range(b)
+                    .ok_or("local binding has no source position")?,
+            )));
         }
         if let ValueNs::FunctionId(f) = resolved {
             let src = f.lookup(db).source(db);
@@ -1123,10 +1116,13 @@ impl Scope {
                 return Ok(None);
             }
         }
-        if let Some(Reference {
-            import: Some(tree),
-            expansion,
-        }) = scope.reference(original_at, name, Namespace::Value)
+        if let Some((
+            Reference {
+                import: Some(tree),
+                expansion,
+            },
+            _,
+        )) = scope.reference(original_at, name, Namespace::Value)
         {
             return Ok(Some((
                 "import",
@@ -1159,81 +1155,261 @@ impl Scope {
         Ok(range.map(|r| ("declaration", r)))
     }
 
-    pub fn reference(&self, at: TextRange, name: &str, namespace: Namespace) -> Option<Reference> {
-        let at = self.positions.model(at);
-        self.observe(at, name, false);
+    pub(crate) fn outputs<'a>(
+        source: &Source,
+        region: &Location,
+        names: impl Iterator<Item = &'a str>,
+    ) -> EditResult<()> {
+        // A point between two statements has no HIR expression scope of its own.
+        let end = region.range().end();
+        let mut uses = String::from(";(");
+        let mut references = Vec::new();
+        for name in names {
+            let start = end + TextSize::of(uses.as_str());
+            references.push((name, TextRange::at(start, TextSize::of(name))));
+            uses.push_str(name);
+            uses.push(',');
+        }
+        uses.push_str(");");
+        let mut text = source.to_string();
+        text.insert_str(usize::from(end), &uses);
+        let mut model = source.clone();
+        model.root = ra_ap_syntax::SourceFile::parse(&text, source.edition).syntax_node();
+        let site = model
+            .root
+            .token_at_offset(end)
+            .right_biased()
+            .and_then(|t| t.parent())
+            .ok_or("output bindings have no enclosing continuation")?;
+        let scope = Scope::new(&model, &region.at(site))?;
+        for (name, range) in references {
+            let decl = scope
+                .as_ref()
+                .and_then(|s| s.local_declaration(range, name))
+                .ok_or_else(|| {
+                    format!("declaration of binding `{name}` is unavailable or ambiguous")
+                })?;
+            if !region.range().contains_range(decl) {
+                return Err(
+                    format!("output `{name}` is declared outside the selected region").into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn local_declaration(&self, range: TextRange, name: &str) -> Option<TextRange> {
         let db: &Db = &self.db;
-        let name = Name::new_root(name.trim_start_matches("r#"));
-        let (scope, hygiene) = self.context(at, &name)?;
+        let name = Name::new_root(crate::resolve::ident(name));
+        let (scope, hygiene) = self.context(self.positions.model(range), &name)?;
         let resolver = resolver_for_scope(db, self.owner?, scope);
+        let ResolveValueResult::ValueNs(ValueNs::LocalBinding(b)) =
+            resolver.resolve_path_in_value_ns(db, &name_path(name), hygiene)?
+        else {
+            return None;
+        };
+        self.binding_range(b)
+    }
+
+    fn binding_range(&self, binding: hir_def::hir::BindingId) -> Option<TextRange> {
+        let db: &Db = &self.db;
+        let (_, map) = Body::with_source_map(db, self.owner?);
+        let pat = map
+            .patterns_for_binding(binding)
+            .iter()
+            .find_map(|&p| map.pat_syntax(p).ok())?;
+        let node = pat.value.to_node(&pat.file_id.parse_or_expand(db));
+        let r =
+            InFile::new(pat.file_id, node.syntax()).original_file_range_with_macro_call_input(db);
+        self.positions.source(r.range)
+    }
+    pub(crate) fn unresolved_method(
+        &self,
+        call: &ast::MethodCallExpr,
+        at: TextRange,
+        bound: Option<&crate::resolve::method::Target>,
+        lost: impl Fn(TextRange) -> bool,
+    ) -> EditResult<Option<(String, Reference)>> {
+        use hir_def::{nameres::diagnostics::DefDiagnosticKind, resolver::HasResolver};
+        let db: &Db = &self.db;
+        let Some(owner) = self.owner else {
+            return Ok(None);
+        };
+        let name = call.name_ref().ok_or("method has no name")?;
+        let (scope, _) = self
+            .context(self.positions.model(at), &Name::new_root(name.text()))
+            .unwrap_or((None, HygieneId::ROOT));
+        let fail = |path: &str| {
+            format!(
+                "cannot resolve `{call}` with local import `{path}`; supply its declarations or bind the method"
+            )
+        };
+        let resolver = resolver_for_scope(db, owner, scope);
+        if bound.is_none() {
+            let destination = owner.resolver(db).traits_in_scope(db);
+            for &id in resolver.traits_in_scope(db).difference(&destination) {
+                let tr = hir::Trait::from(id);
+                if tr
+                    .all_supertraits(db)
+                    .into_iter()
+                    .flat_map(|t| t.items(db))
+                    .filter_map(|i| i.as_function())
+                    .any(|f| f.name(db).as_str() == crate::resolve::ident(name.text()))
+                    && let Some(Some((_, r))) = self.trait_import(tr, at, name.text())
+                    && let Some(tree) = r.import
+                    && lost(r.expansion.unwrap_or_else(|| tree.syntax().text_range()))
+                {
+                    return Err(fail(&crate::resolve::import_path(&tree)).into());
+                }
+            }
+        }
+        let explicit = bound
+            .and_then(|b| b.trait_.as_ref())
+            .map(crate::resolve::path_name);
+        let scopes = ExprScopes::of(db, owner);
+        for block in scopes.scope_chain(scope).filter_map(|s| scopes.block(s)) {
+            let map = block_def_map(db, block);
+            for d in map.diagnostics() {
+                let DefDiagnosticKind::UnresolvedImport { id, index } = d.kind else {
+                    continue;
+                };
+                if d.in_module != map.root_module_id() {
+                    continue;
+                }
+                let tree = hir_def::src::use_tree_to_ast(db, id, index);
+                let Some(r) = self.import_source(id.file_id, tree.clone()) else {
+                    continue;
+                };
+                if !lost(
+                    r.expansion
+                        .unwrap_or_else(|| r.import.as_ref().unwrap().syntax().text_range()),
+                ) {
+                    continue;
+                }
+                let path = crate::resolve::import_path(&tree);
+                if let Some(p) = &explicit {
+                    let glob = tree.star_token().is_some();
+                    let alias = tree.rename().and_then(|v| v.name());
+                    let member = if glob {
+                        p.strip_prefix(&format!("{path}::"))
+                            .filter(|s| !s.contains("::"))
+                    } else {
+                        (p == &path || alias.as_ref().is_some_and(|n| n.text() == p))
+                            .then_some(path.rsplit("::").next().unwrap())
+                    };
+                    if let Some(member) = member {
+                        return Ok(Some((member.into(), r)));
+                    }
+                } else if bound.is_none() {
+                    return Err(fail(&path).into());
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub(crate) fn reference(
+        &self,
+        at: TextRange,
+        head: &str,
+        ns: Namespace,
+    ) -> Option<(Reference, bool)> {
+        let db: &Db = &self.db;
+        let at = self.positions.model(at);
+        self.observe(at, head, false);
+        let name = Name::new_root(crate::resolve::ident(head));
+        let owner = self.owner?;
+        let (scope, hygiene) = self.context(at, &name)?;
+        let resolver = resolver_for_scope(db, owner, scope);
+        use crate::flow::Reference;
+        use hir_def::{HasModule, resolver::HasResolver};
         let path = name_path(name.clone());
-        let (file, import) = match namespace {
+        let (decl, import): (ModuleDefId, _) = match ns {
             Namespace::Value => {
-                let ResolveValueResult::ValueNs(value) =
+                let ResolveValueResult::ValueNs(v) =
                     resolver.resolve_path_in_value_ns(db, &path, hygiene)?
                 else {
                     return None;
                 };
-                let (def, file): (ModuleDefId, _) = match value {
-                    ValueNs::LocalBinding(_) => {
-                        return Some(Reference {
-                            import: None,
-                            expansion: None,
-                        });
-                    }
-                    ValueNs::FunctionId(f) => (f.into(), f.lookup(db).id.file_id),
-                    ValueNs::ConstId(c) => (c.into(), c.lookup(db).id.file_id),
-                    ValueNs::StaticId(s) => (s.into(), s.lookup(db).id.file_id),
-                    ValueNs::StructId(s) => (s.into(), s.lookup(db).id.file_id),
-                    ValueNs::EnumVariantId(v) => (v.into(), v.lookup(db).id.file_id),
+                let def: ModuleDefId = match v {
+                    ValueNs::FunctionId(d) => d.into(),
+                    ValueNs::ConstId(d) => d.into(),
+                    ValueNs::StaticId(d) => d.into(),
+                    ValueNs::StructId(d) => d.into(),
+                    ValueNs::EnumVariantId(d) => d.into(),
                     _ => return None,
                 };
-                let scopes = ExprScopes::of(db, self.owner?);
+                let scopes = ExprScopes::of(db, owner);
                 let import = scopes.scope_chain(scope).find_map(|s| {
                     let block = scopes.block(s)?;
-                    let blocks = block_def_map(db, block);
-                    let item = blocks[blocks.root_module_id()].scope.get(&name).values?;
-                    (item.def == def).then_some(item.import).flatten()
+                    let map = block_def_map(db, block);
+                    let i = map[map.root_module_id()].scope.get(&name).values?;
+                    (i.def == def).then_some(i.import).flatten()
                 });
-                (file, import)
+                (def, import)
             }
             Namespace::Type => {
-                let (ty, None, import) = resolver.resolve_path_in_type_ns(db, &path)? else {
+                let (v, None, i) = resolver.resolve_path_in_type_ns(db, &path)? else {
                     return None;
                 };
-                let file = match ty {
-                    TypeNs::AdtId(AdtId::StructId(id)) => id.lookup(db).id.file_id,
-                    TypeNs::AdtId(AdtId::EnumId(id)) => id.lookup(db).id.file_id,
-                    TypeNs::AdtId(AdtId::UnionId(id)) => id.lookup(db).id.file_id,
-                    TypeNs::TypeAliasId(id) => id.lookup(db).id.file_id,
-                    TypeNs::TraitId(id) => id.lookup(db).id.file_id,
-                    TypeNs::ModuleId(id) => id.def_map(db)[id].definition_source_file_id(),
+                let d = match v {
+                    TypeNs::AdtId(d) | TypeNs::AdtSelfType(d) => d.into(),
+                    TypeNs::EnumVariantId(d) => d.into(),
+                    TypeNs::TypeAliasId(d) => d.into(),
+                    TypeNs::TraitId(d) => d.into(),
+                    TypeNs::ModuleId(d) => d.into(),
                     _ => return None,
                 };
-                (file, import.and_then(|i| i.import_or_glob()))
+                (d, i.and_then(|i| i.import_or_glob()))
             }
             Namespace::Macro => {
                 let m = resolver.resolve_path_as_macro(db, path.mod_path()?, None)?;
-                (
-                    m.def
-                        .definition(db)
-                        .ast_id()
-                        .either(|a| a.file_id, |a| a.file_id),
-                    m.import.and_then(|i| i.import_or_glob()),
-                )
+                (m.def.into(), m.import.and_then(|i| i.import_or_glob()))
             }
         };
-        let original = |file: hir_expand::HirFileId| {
-            file.original_call_node(db)
-                .filter(|n| Some(n.file_id) == self.file.file_id())
-                .and_then(|n| self.positions.source(n.value.text_range()))
+        let r = owner.resolver(db);
+        let at_destination = match ns {
+            Namespace::Macro => r
+                .resolve_path_as_macro(db, path.mod_path()?, None)
+                .is_some_and(|v| ModuleDefId::from(v.def) == decl),
+            Namespace::Type => {
+                r.resolve_module_path_in_items(db, path.mod_path()?)
+                    .take_types()
+                    == Some(decl)
+            }
+            Namespace::Value => {
+                r.resolve_module_path_in_items(db, path.mod_path()?)
+                    .take_values()
+                    == Some(decl)
+            }
         };
-        if let Some(import) = import {
-            return self.import_reference(import);
+        if let Some(i) = import
+            && let Some(reference) = self.import_reference(i)
+        {
+            return Some((reference, at_destination));
         }
-        Some(Reference {
-            import: None,
-            expansion: Some(original(file)?),
+        if at_destination {
+            return None;
+        }
+        let id = decl.module(db)?;
+        if id.block(db).is_none() || id.krate(db) != owner.module(db).krate(db) {
+            return None;
+        }
+        let range = definition_source(&hir::Semantics::new(db), decl.into())?;
+        let pos = range
+            .file_id
+            .original_call_node(db)
+            .map(|s| s.value.text_range())
+            .unwrap_or_else(|| range.value.text_range());
+        (range.file_id.original_file_respecting_includes(db)
+            == self.file.original_file_respecting_includes(db))
+        .then(|| {
+            (
+                Reference {
+                    import: None,
+                    expansion: self.positions.source(pos),
+                },
+                false,
+            )
         })
     }
 }

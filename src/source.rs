@@ -252,8 +252,10 @@ impl Source {
         let root = match fragment::file(description, self.edition) {
             Ok(root) => root,
             Err(declaration_error) => {
-                let root = fragment::file(&format!("fn f() {{ let {description} = (); }}"), self.edition)
-                    .map_err(|pattern_error| format!("invalid interface declaration ({declaration_error}) or binding pattern ({pattern_error})"))?;
+                let text = format!("fn f() {{ let {description} = (); }}");
+                let root = fragment::file(&text, self.edition).map_err(|pattern_error| {
+                    format!("invalid interface declaration ({declaration_error}) or binding pattern ({pattern_error})")
+                })?;
                 let binding = fragment::one::<ast::LetStmt>(&root)?;
                 let pattern = binding.pat().ok_or("description has no binding pattern")?;
                 if !matches!(

@@ -9,7 +9,7 @@ use ra_ap_syntax::{
 use crate::{
     Result, resolve,
     source::Location,
-    symbol::{self, Binding, Namespace},
+    symbol::{self, Namespace},
 };
 
 pub(crate) struct Imports {
@@ -20,7 +20,7 @@ pub(crate) struct Imports {
     pub caller: Option<TextRange>,
     caller_leaves: HashSet<TextRange>,
     helper_leaves: HashSet<TextRange>,
-    helper: Location,
+    helper: ast::Fn,
 }
 
 pub(crate) struct Reference {
@@ -69,34 +69,45 @@ impl Imports {
             caller: None,
             caller_leaves: HashSet::new(),
             helper_leaves: HashSet::new(),
-            helper: Location::root(signature.syntax().clone(), moved.edition),
+            helper: signature.clone(),
         })
-    }
-
-    fn lost(&self, item: &Location) -> bool {
-        self.destination.contains(item) && !self.moved.contains(item)
     }
 
     pub fn query(
         &mut self,
-        definitions: &[Location],
+        scope: &crate::expand::Scope,
         at: TextRange,
         name: &str,
-        namespace: Namespace,
-        scope: Option<&crate::expand::Scope>,
-    ) -> Result<bool> {
-        let Some(found) = scope.and_then(|s| s.reference(at, name, namespace)) else {
-            return Ok(false);
-        };
+        ns: Namespace,
+    ) -> Result<()> {
+        let (head, ns) = name
+            .split_once("::")
+            .map_or((name, ns), |(p, _)| (p, Namespace::Type));
+        if let Some((found, visible)) = scope.reference(at, head, ns) {
+            self.resolved(scope, head, ns, found, visible)?;
+        }
+        Ok(())
+    }
+    fn resolved(
+        &mut self,
+        scope: &crate::expand::Scope,
+        name: &str,
+        ns: Namespace,
+        found: Reference,
+        visible: bool,
+    ) -> Result<()> {
         if let Some(call) = found.expansion {
             self.check_declaration(name, call)?;
             if found.import.is_none()
                 && self.caller.is_none()
                 && self.destination.range().contains_range(call)
                 && !self.moved.range().contains_range(call)
-                && !self.parameter(name, namespace)
+                && !self.parameter(name, ns)
             {
-                return Err(format!("`{name}` refers to a declaration generated at {call:?}, outside the extracted code").into());
+                return Err(format!(
+                    "`{name}` uses a local declaration at {call:?}, outside the extracted code"
+                )
+                .into());
             }
         }
         if let Some(tree) = found.import {
@@ -105,49 +116,23 @@ impl Imports {
                 .unwrap_or_else(|| tree.syntax().text_range());
             if self.moved.range().contains_range(pos) {
                 self.record_leaf(pos);
-            } else if self.caller.is_none() {
-                let lookup = |path: &str| {
-                    symbol::lookup(
-                        definitions,
-                        &self.destination,
-                        path,
-                        Some(namespace),
-                        &mut HashSet::new(),
-                    )
-                };
-                let mut target = resolve::import_path(&tree);
-                if tree.star_token().is_some() {
-                    target = format!("{target}::{name}");
-                }
-                if !matches!((lookup(name).as_slice(),lookup(&target).as_slice()),([a],[b]) if a.same_target(b))
-                {
-                    self.import(&tree, name);
-                }
+            } else if self.caller.is_none()
+                && !visible
+                && self.destination.range().contains_range(pos)
+                && self.import(&tree, name)
+            {
+                self.use_path(scope, pos, &tree)?;
             }
-        }
-        Ok(true)
-    }
-
-    pub fn reference<'a>(
-        &mut self,
-        definitions: &[Location],
-        at: &'a Location,
-        parents: impl Iterator<Item = &'a Location>,
-        name: &str,
-        namespace: Namespace,
-    ) -> Result<()> {
-        let (bindings, _) = symbol::scoped(definitions, at, parents, name, namespace);
-        if let [b] = bindings.as_slice() {
-            self.binding(name, namespace, b, |dest| matches!(
-                symbol::lookup(definitions, dest, name, Some(namespace), &mut HashSet::new()).as_slice(),
-                [other] if b.same_target(other)
-            ))?;
         }
         Ok(())
     }
-
+    pub(super) fn loses_import(&self, range: TextRange) -> bool {
+        self.destination.range().contains_range(range)
+            && self.moved.range().contains_range(range) == self.caller.is_some()
+    }
     pub fn method(
         &mut self,
+        scope: &crate::expand::Scope,
         call: &ast::MethodCallExpr,
         name: &str,
         reference: Reference,
@@ -163,214 +148,97 @@ impl Imports {
         }
         if self.moved.range().contains_range(pos) {
             self.record_leaf(pos);
-        } else if self.caller.is_none() {
-            self.import(&tree, name);
+        } else if self.caller.is_none() && self.import(&tree, name) {
+            self.use_path(scope, pos, &tree)?;
         }
         Ok(())
     }
 
-    pub fn visit<'a>(
+    pub fn visit(
         &mut self,
-        definitions: &[Location],
-        at: &'a Location,
-        parents: impl Iterator<Item = &'a Location> + Clone,
-        explicit: Option<&resolve::method::Target>,
-        origin: Option<ra_ap_syntax::TextRange>,
-        scope: Option<&crate::expand::Scope>,
+        at: &Location,
+        range: TextRange,
+        scope: &crate::expand::Scope,
     ) -> Result<()> {
         if let Some(tree) = ast::UseTree::cast(at.node.clone()) {
             if tree.use_tree_list().is_none() && !self.direct_leaf(&tree) {
-                self.use_path(definitions, at, &tree)?;
+                self.use_path(scope, range, &tree)?;
             }
-        } else if let Some(call) = ast::MacroCall::cast(at.node.clone())
-            && self.caller.is_some()
-        {
-            let path = call.path().ok_or("macro call has no path")?;
-            let name = resolve::path_name(&path);
-            if let Some(pos) = origin.and_then(|r| scope?.macro_declaration(r)) {
-                self.check_declaration(&name, pos)?;
-            }
-            if path.as_single_name_ref().is_none()
-                || match origin {
-                    Some(r) => !self.query(definitions, r, &name, Namespace::Macro, scope)?,
-                    None => true,
-                }
-            {
-                self.reference(definitions, at, parents, &name, Namespace::Macro)?;
-            }
-        } else if let Some(path) = ast::Path::cast(at.node.clone())
-            && let Some(namespace) = symbol::path_namespace(&path)
-            && namespace != Namespace::Macro
-            && !path
+        } else if let Some(p) = ast::Path::cast(at.node.clone())
+            && p.qualifier().is_none()
+            && let Some(ns) = symbol::path_namespace(&p)
+            && ns != Namespace::Macro
+            && !p
                 .syntax()
                 .ancestors()
                 .any(|n| ast::UseTree::can_cast(n.kind()))
         {
-            let name = resolve::path_name(&path);
-            if path.as_single_name_ref().is_none()
-                || match origin {
-                    Some(r) => !self.query(definitions, r, &name, namespace, scope)?,
-                    None => true,
-                }
-            {
-                self.reference(definitions, at, parents, &name, namespace)?;
-            }
-        } else if let Some(pat) = ast::IdentPat::cast(at.node.clone())
-            && pat.ref_token().is_none()
-            && pat.mut_token().is_none()
-            && pat.pat().is_none()
-            && let Some(name) = pat.name()
+            self.query(scope, range, &resolve::path_name(&p), ns)?;
+        } else if let Some(p) = ast::IdentPat::cast(at.node.clone())
+            && let Some(n) = p.name()
+            && p.ref_token().is_none()
+            && p.mut_token().is_none()
+            && p.pat().is_none()
         {
-            let (bindings, _) = symbol::scoped(
-                definitions,
-                at,
-                parents.clone(),
-                name.text(),
-                Namespace::Value,
-            );
-            if matches!(bindings.as_slice(),[b] if b.unresolved.is_none() && matches!(b.declaration.node.kind(),ra_ap_syntax::SyntaxKind::CONST|ra_ap_syntax::SyntaxKind::STRUCT|ra_ap_syntax::SyntaxKind::VARIANT))
-            {
-                self.reference(definitions, at, parents, name.text(), Namespace::Value)?;
-            }
-        } else if let Some(call) = ast::MethodCallExpr::cast(at.node.clone()) {
-            let name = call.name_ref().ok_or("method call has no name")?;
-            let imports: Vec<_> = origin
-                .zip(scope)
-                .into_iter()
-                .flat_map(|(r, s)| s.imports(r, name.text()))
-                .filter_map(|(r, t)| {
-                    let site = self
-                        .destination
-                        .file_root()
-                        .covering_element(r)
-                        .ancestors()
-                        .find_map(ast::MacroCall::cast)?;
-                    Some((self.destination.at(site.syntax().clone()), t))
-                })
-                .collect();
-            if let Some(target) = explicit {
-                if let Some((b, name)) =
-                    target.trait_import(definitions, at, parents.clone(), &imports)
-                {
-                    if let Some((site, tree)) = imports
-                        .iter()
-                        .find(|(_, tree)| b.imports.iter().any(|i| &i.leaf.node == tree.syntax()))
-                    {
-                        self.check_declaration(&call.to_string(), site.range())?;
-                        if self.caller.is_none()
-                            && self.lost(site)
-                            && symbol::in_scope_trait(definitions, &self.destination, &b, &name)
-                                .is_none()
-                        {
-                            self.import(tree, &name);
-                        }
-                    }
-                    self.binding(&name, Namespace::Type, &b, |dest| {
-                        symbol::in_scope_trait(definitions, dest, &b, &name).is_some()
-                    })?;
-                }
-            } else {
-                for site in std::iter::once(at).chain(parents) {
-                    if let Some(import) = symbol::method_import(
-                        definitions,
-                        site,
-                        name.text(),
-                        |leaf| {
-                            if self.caller.is_some() {
-                                self.moved.contains(leaf)
-                            } else {
-                                self.lost(leaf)
-                            }
-                        },
-                        &self.destination,
-                        &imports,
-                    ) {
-                        return Err(format!("cannot determine whether `{call}` uses `{import}`; supply its declarations or use Source::bind_method").into());
-                    }
-                }
-            }
+            self.query(scope, range, n.text(), Namespace::Value)?;
         }
         Ok(())
     }
-
-    pub fn binding(
-        &mut self,
-        path: &str,
-        namespace: Namespace,
-        binding: &Binding,
-        same_at_destination: impl FnOnce(&Location) -> bool,
-    ) -> Result<()> {
-        for import in &binding.imports {
-            if self.moved.contains(&import.leaf) {
-                self.record_leaf(import.leaf.range());
-            }
-        }
-        let decl = &binding.declaration;
-        let local = binding.unresolved.is_none()
-            && self.destination.contains(decl)
-            && (ast::Item::can_cast(decl.node.kind()) || ast::Variant::can_cast(decl.node.kind()))
-            && !ast::MacroRules::cast(decl.node.clone()).is_some_and(|r| {
-                r.attrs()
-                    .any(|a| a.simple_name().as_deref() == Some("macro_export"))
+    fn parameter(&self, name: &str, ns: Namespace) -> bool {
+        let f = &self.helper;
+        let ident = resolve::ident(name);
+        if let Some(list) = f.syntax().children().find_map(ast::GenericParamList::cast)
+            && list.generic_params().any(|p| {
+                matches!(
+                    (&p, ns),
+                    (ast::GenericParam::TypeParam(_), Namespace::Type)
+                        | (ast::GenericParam::ConstParam(_), Namespace::Value)
+                ) && p
+                    .syntax()
+                    .children()
+                    .find_map(ast::Name::cast)
+                    .is_some_and(|n| resolve::ident(n.text()) == ident)
             })
-            && decl
-                .ancestors()
-                .into_iter()
-                .take_while(|n| n != &self.destination.node)
-                .find(|n| {
-                    n.parent()
-                        .is_some_and(|p| ast::StmtList::can_cast(p.kind()))
-                })
-                .is_some_and(|n| ast::Item::can_cast(n.kind()) && !ast::Impl::can_cast(n.kind()));
-        if self.caller.is_some() {
-            if local {
-                self.check_declaration(path, decl.range())?;
-            }
-            return Ok(());
+        {
+            return true;
         }
-        if !local && !binding.imports.iter().any(|i| self.lost(&i.leaf)) {
-            return Ok(());
-        }
-        if same_at_destination(&self.destination) || self.moved.contains(&binding.declaration) {
-            return Ok(());
-        }
-        if !local {
-            self.carry(binding)?;
-            return Ok(());
-        }
-        if self.parameter(path, namespace) {
-            return Ok(());
-        }
-        let name = binding
-            .declaration
-            .node
-            .children()
-            .find_map(ast::Name::cast);
-        Err(format!("`{path}` uses the local declaration `{}` at {:?}, outside the extracted code and not visible from the helper",
-            name.map(|n| n.to_string()).unwrap_or_else(||path.into()), binding.declaration.range()).into())
+        ns == Namespace::Value
+            && f.param_list().is_some_and(|l| {
+                ident == "self" && l.self_param().is_some()
+                    || l.params()
+                        .filter_map(|p| p.pat())
+                        .flat_map(|p| {
+                            p.syntax()
+                                .descendants()
+                                .filter_map(ast::IdentPat::cast)
+                                .collect::<Vec<_>>()
+                        })
+                        .any(|p| p.name().is_some_and(|n| resolve::ident(n.text()) == ident))
+            })
     }
-
-    fn parameter(&self, path: &str, namespace: Namespace) -> bool {
-        let (head, ns) = path
-            .split_once("::")
-            .map_or((path, namespace), |(head, _)| (head, Namespace::Type));
-        symbol::locals(&self.helper, head, Some(ns)).is_some()
-    }
-
-    pub(super) fn parameter_value(&self, at: &Location, expr: &ast::Expr) -> Option<ast::Type> {
-        let ast::Expr::PathExpr(p) = expr else {
+    pub(super) fn parameter_value(
+        &self,
+        scope: &crate::expand::Scope,
+        at: &Location,
+        e: &ast::Expr,
+    ) -> Option<ast::Type> {
+        let ast::Expr::PathExpr(p) = e else {
             return None;
         };
         let name = p.path()?.as_single_name_ref()?;
-        let ns = Some(Namespace::Value);
-        let (original, _) = symbol::locals(&at.at(p.syntax().clone()), name.text(), ns)?;
-        if self.moved.contains(&original) {
+        let original = scope.local_declaration(at.at(p.syntax().clone()).range(), name.text())?;
+        if self.moved.range().contains_range(original) {
             return None;
         }
-        let (parameter, _) = symbol::locals(&self.helper, name.text(), ns)?;
-        ast::Param::cast(parameter.node.parent()?)?.ty()
+        self.helper.param_list()?.params().find_map(|p| {
+            let ast::Pat::IdentPat(binding) = p.pat()? else {
+                return None;
+            };
+            (resolve::ident(binding.name()?.text()) == resolve::ident(name.text()))
+                .then(|| p.ty())
+                .flatten()
+        })
     }
-
     fn direct_leaf(&self, tree: &ast::UseTree) -> bool {
         tree.syntax()
             .ancestors()
@@ -384,14 +252,35 @@ impl Imports {
             })
     }
 
-    fn use_path(&mut self, defs: &[Location], site: &Location, tree: &ast::UseTree) -> Result<()> {
+    fn use_path(
+        &mut self,
+        scope: &crate::expand::Scope,
+        at: TextRange,
+        tree: &ast::UseTree,
+    ) -> Result<()> {
         let path = resolve::import_path(tree);
         for ns in [Namespace::Type, Namespace::Value, Namespace::Macro] {
-            self.reference(defs, site, std::iter::empty(), &path, ns)?;
+            self.query(scope, at, &path, ns)?;
         }
         Ok(())
     }
-
+    pub(crate) fn macro_declaration(&self, name: &str, decl: &Location) -> Result<()> {
+        if !self.destination.contains(decl) {
+            return Ok(());
+        }
+        let range = decl.range();
+        self.check_declaration(name, range)?;
+        if self.caller.is_none()
+            && self.destination.range().contains_range(range)
+            && !self.moved.range().contains_range(range)
+        {
+            return Err(format!(
+                "`{name}` uses the local macro at {range:?}, outside the extracted code"
+            )
+            .into());
+        }
+        Ok(())
+    }
     fn check_declaration(&self, name: &str, declaration: TextRange) -> Result<()> {
         if let Some(at) = self.caller
             && self.moved.range().contains_range(declaration)
@@ -417,7 +306,7 @@ impl Imports {
         &mut self,
         region: &[SyntaxElement],
         edits: &mut Vec<(TextRange, String)>,
-        definitions: &[Location],
+        scope: Option<&crate::expand::Scope>,
     ) -> Result<Vec<ast::Use>> {
         let mut retained = Vec::new();
         let items = || {
@@ -438,7 +327,9 @@ impl Imports {
                     && visited.insert(p)
             }) {
                 self.caller = caller.then(|| site.range());
-                self.use_path(definitions, site, leaf)?;
+                if let Some(scope) = scope {
+                    self.use_path(scope, site.range(), leaf)?;
+                }
             }
         }
         for item in items() {
@@ -469,21 +360,7 @@ impl Imports {
         Ok(retained)
     }
 
-    fn carry(&mut self, binding: &Binding) -> Result<()> {
-        for import in &binding.imports {
-            if !self.lost(&import.leaf) {
-                continue;
-            }
-            let tree = ast::UseTree::cast(import.leaf.node.clone()).ok_or("expected an import")?;
-            if tree.star_token().is_some() && binding.unresolved.is_some() {
-                continue;
-            }
-            self.import(&tree, &import.name);
-        }
-        Ok(())
-    }
-
-    fn import(&mut self, tree: &ast::UseTree, name: &str) {
+    fn import(&mut self, tree: &ast::UseTree, name: &str) -> bool {
         let mut path = symbol::import_target(tree);
         if tree.star_token().is_some() {
             let prefix = if ra_ap_syntax::utils::is_raw_identifier(name, self.destination.edition) {
@@ -505,9 +382,11 @@ impl Imports {
             .expect("import tree belongs to a use declaration");
         let attrs: String = item.attrs().map(|a| format!("{a}\n")).collect();
         let decl = format!("{attrs}use {path};");
-        if !self.uses.contains(&decl) {
-            self.uses.push(decl)
+        if self.uses.contains(&decl) {
+            return false;
         }
+        self.uses.push(decl);
+        true
     }
 }
 

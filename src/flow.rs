@@ -134,19 +134,19 @@ impl Jump {
         if values.iter().any(|(_, v)| v.is_none()) {
             return Ok(Some("()".into()));
         }
-        let mut parameters = values.iter().map(|(j, v)| {
-            (j.view == 0).then_some(())?;
-            imports
-                .parameter_value(&j.location, v.as_ref()?)
-                .map(|t| t.to_string())
-        });
-        let parameter = parameters
-            .next()
-            .flatten()
-            .filter(|ty| parameters.all(|p| p.as_ref() == Some(ty)));
         if self.target.file_root() == &source.root
             && macros.load_scope(source, destination)?
             && let Some(ty) = macros.graph().and_then(|g| {
+                let mut parameters = values.iter().map(|(j, v)| {
+                    (j.view == 0).then_some(())?;
+                    imports
+                        .parameter_value(g.scope(), &j.location, v.as_ref()?)
+                        .map(|t| t.to_string())
+                });
+                let parameter = parameters
+                    .next()
+                    .flatten()
+                    .filter(|ty| parameters.all(|p| p.as_ref() == Some(ty)));
                 for (j, value) in &values {
                     if let Some(expr) = value {
                         g.observe_paths(&j.location, expr.syntax());
@@ -210,7 +210,6 @@ struct Exits {
     jumps: Vec<Jump>,
     tries: Vec<Location>,
     imports: Imports,
-    definitions: Vec<Location>,
     track_exits: bool,
 }
 
@@ -225,18 +224,9 @@ impl Exits {
         flow: bool,
     ) -> Result<Self> {
         imports.has_locals |= !retained.is_empty();
-        let definitions = if imports.has_locals {
-            resolve::declarations(source)
-                .into_iter()
-                .map(|(_, at)| at)
-                .collect()
-        } else {
-            Vec::new()
-        };
         let mut exits = Self {
             macros,
             imports,
-            definitions,
             jumps: Vec::new(),
             tries: Vec::new(),
             track_exits: flow,
@@ -282,7 +272,7 @@ impl Exits {
                     | SyntaxKind::AWAIT_EXPR
             )
             || ast::MacroCall::can_cast(kind)
-            || !self.definitions.is_empty()
+            || self.imports.has_locals
                 && matches!(
                     kind,
                     SyntaxKind::PATH
@@ -295,7 +285,7 @@ impl Exits {
             return Ok(());
         }
         let at = site.at(node.clone());
-        if !self.definitions.is_empty() {
+        if self.imports.has_locals {
             let imports = &mut self.imports;
             imports.caller = imports.caller.map(|_| {
                 self.macros
@@ -309,36 +299,26 @@ impl Exits {
                     self.macros
                         .bound(source, view, &at, name.syntax().text_range())
                 });
-            let method = if bound.is_none()
-                && let Some(call) = ast::MethodCallExpr::cast(node.clone())
-                && let Some(graph) = self.macros.graph()
-            {
+            if let Some(graph) = self.macros.graph() {
                 let origin = self.macros.parents(view).last().unwrap_or(&at);
-                graph.observe_method(origin);
                 let range = self
                     .macros
                     .source_range(view, node.text_range())
                     .unwrap_or_else(|| origin.range());
-                graph
-                    .scope()
-                    .method_import(&self.macros, view, &call, range)
-                    .map(|import| (call, import))
-            } else {
-                None
-            };
-            if let Some((call, import)) = method {
-                if let Some((name, r)) = import {
-                    imports.method(&call, &name, r)?;
+                if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+                    graph.observe_method(origin);
+                    let scope = graph.scope();
+                    let found = match scope.method_import(&self.macros, view, &call, range, bound) {
+                        Some(r) => r,
+                        None => scope
+                            .unresolved_method(&call, range, bound, |r| imports.loses_import(r))?,
+                    };
+                    if let Some((name, r)) = found {
+                        imports.method(scope, &call, &name, r)?;
+                    }
+                } else {
+                    imports.visit(&at, range, graph.scope())?;
                 }
-            } else {
-                imports.visit(
-                    &self.definitions,
-                    &at,
-                    self.macros.parents(view),
-                    bound,
-                    self.macros.source_range(view, node.text_range()),
-                    self.macros.scope(),
-                )?;
             }
         }
         if let Some(call) = ast::MacroCall::cast(node.clone()) {
@@ -615,30 +595,19 @@ impl Analysis {
         let tail = tail && options.outputs.is_empty();
         let mut bindings: Vec<(String, ast::Pat)> = Vec::new();
         if !options.outputs.is_empty() {
-            let end = region
-                .last()
-                .and_then(SyntaxElement::next_sibling_or_token)
-                .ok_or("output bindings have no enclosing continuation")?;
-            let mut context = location.at(end.parent().ok_or("output bindings have no scope")?);
-            context.region = Some(vec![end]);
-            let definitions = resolve::declarations(source)
-                .into_iter()
-                .map(|(_, location)| location)
-                .collect::<Vec<_>>();
             for pattern in &options.outputs {
                 let binding = fragment::binding(pattern, edition)?;
                 if binding.ref_token().is_some() || binding.pat().is_some() {
                     return Err("an output must be a name or mutable binding".into());
                 }
                 let name = binding.name().ok_or("output binding has no name")?;
-                let declaration = symbol::binding(&definitions, &context, name.text())?;
-                if !scope.range().contains_range(declaration.range()) {
-                    return Err(
-                        format!("output `{name}` is declared outside the selected region").into(),
-                    );
-                }
                 bindings.push((name.text().to_owned(), binding.into()));
             }
+            crate::expand::Scope::outputs(
+                source,
+                &scope,
+                bindings.iter().map(|(n, _)| n.as_str()),
+            )?;
         }
         let imports = Imports::new(source, &scope, signature, &mut macros)?;
         #[cfg(feature = "build")]
@@ -650,7 +619,6 @@ impl Analysis {
             mut jumps,
             tries,
             mut imports,
-            definitions,
             ..
         } = Exits::collect(
             source,
@@ -744,7 +712,7 @@ impl Analysis {
             }
         }
         let mut changes = Vec::new();
-        let retained = imports.partition(region, &mut changes, &definitions)?;
+        let retained = imports.partition(region, &mut changes, macros.scope())?;
         let (macros, names) = {
             let names = region
                 .first()

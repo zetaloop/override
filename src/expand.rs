@@ -10,11 +10,7 @@ use span::{
 };
 use syntax_bridge::{DocCommentDesugarMode, SpanMapper, TopEntryPoint};
 
-use crate::{
-    Result, Source, resolve,
-    source::Location,
-    symbol::{self, Binding, Namespace},
-};
+use crate::{Result, Source, resolve, source::Location, symbol::Namespace};
 
 mod builtin;
 #[cfg(feature = "build")]
@@ -93,9 +89,8 @@ pub(crate) struct Macros {
     pub calls: Vec<Invocation>,
     graph: Option<scope::CallGraph>,
     db: salsa::DatabaseImpl,
-    definitions: Vec<Location>,
     views: Vec<View>,
-    recursion_limit: usize,
+    recursion_limit: Option<usize>,
 }
 
 fn attribute(node: &SyntaxNode, name: &str) -> Option<ast::Attr> {
@@ -220,27 +215,6 @@ impl Macros {
         names
     }
 
-    fn load(&mut self, source: &Source) -> Result<()> {
-        let roots = source.roots().collect::<Vec<_>>();
-        self.recursion_limit = roots
-            .iter()
-            .find(|r| r.module.is_empty())
-            .and_then(|r| attribute(&r.root, "recursion_limit"))
-            .and_then(|a| a.syntax().descendants().find_map(ast::Literal::cast))
-            .map(|lit| lit.to_string().trim_matches('"').parse::<usize>())
-            .transpose()?
-            .unwrap_or(128);
-        for root in roots {
-            self.definitions.extend(
-                root.node
-                    .descendants()
-                    .filter(|n| n == &root.node || ast::Item::can_cast(n.kind()))
-                    .map(|n| root.at(n)),
-            );
-        }
-        Ok(())
-    }
-
     fn origin(&self, mut view: usize, mut range: TextRange) -> Option<&Location> {
         while view != 0 {
             let v = &self.views[view - 1];
@@ -353,7 +327,7 @@ impl Macros {
         source.bound(site, range)
     }
 
-    fn resolve(&self, parent: usize, at: &Location, path: &ast::Path) -> Result<Binding> {
+    fn resolve(&self, parent: usize, at: &Location, path: &ast::Path) -> Result<Location> {
         let name = resolve::path_name(path);
         self.graph
             .as_ref()
@@ -368,19 +342,7 @@ impl Macros {
                     g.macro_at(self.parents(parent).last().unwrap_or(at), &name)
                 }
             })
-            .map(Into::into)
             .ok_or_else(|| format!("definition of `{name}!` is unavailable").into())
-    }
-
-    fn excludes_macro_globs(&self, site: &Location, name: &str, candidates: &[Binding]) -> bool {
-        !name.contains("::")
-            && self.graph.as_ref().is_some_and(|g| {
-                candidates
-                    .iter()
-                    .map(Binding::unresolved_glob)
-                    .collect::<Option<Vec<_>>>()
-                    .is_some_and(|globs| g.excludes_macro_globs(site, name, &globs))
-            })
     }
 
     pub fn expand(
@@ -391,19 +353,30 @@ impl Macros {
         call: &ast::MacroCall,
         mut imports: Option<&mut crate::flow::Imports>,
     ) -> Result<(usize, SyntaxNode)> {
-        if self.definitions.is_empty() {
-            self.load(source)?
-        }
+        let limit = if let Some(l) = self.recursion_limit {
+            l
+        } else {
+            let l = source
+                .roots()
+                .find(|r| r.module.is_empty())
+                .and_then(|r| attribute(&r.root, "recursion_limit"))
+                .and_then(|a| a.syntax().descendants().find_map(ast::Literal::cast))
+                .map(|v| v.to_string().trim_matches('"').parse::<usize>())
+                .transpose()?
+                .unwrap_or(128);
+            self.recursion_limit = Some(l);
+            l
+        };
         let depth = if parent == 0 {
             1
         } else {
             self.views[parent - 1].depth + 1
         };
         let path = call.path().ok_or("macro call has no path")?;
-        if depth > self.recursion_limit {
+        if depth > limit {
             return Err(format!(
                 "`{path}!` exceeds the crate's macro recursion limit ({})",
-                self.recursion_limit
+                limit
             )
             .into());
         }
@@ -421,7 +394,7 @@ impl Macros {
                     .unwrap_or(at),
             )
         });
-        let (mut binding, graph_call) = match hit {
+        let (mut definition, graph_call) = match hit {
             Some(hit) => hit,
             None => (
                 self.resolve(parent, at, &path).inspect_err(|_| {
@@ -432,40 +405,21 @@ impl Macros {
                 None,
             ),
         };
-        if self.graph.is_some() && !resolve::path_name(&path).starts_with("$crate::") {
-            let (routes, _) = symbol::scoped(
-                &self.definitions,
-                at,
-                self.parents(parent),
-                &resolve::path_name(&path),
-                Namespace::Macro,
-            );
-            if let [route] = routes.as_slice()
-                && !self.excludes_macro_globs(at, &resolve::path_name(&path), &routes)
-            {
-                binding.imports.clone_from(&route.imports);
-                if route.unresolved.is_none()
-                    && route.declaration.krate == binding.declaration.krate
-                    && route.declaration.range() == binding.declaration.range()
-                {
-                    binding.declaration = route.declaration.clone();
-                }
-            }
-        }
-        if let Some(imports) = imports.as_deref_mut()
+        if let Some(imports) = imports.as_deref_mut().filter(|i| i.has_locals)
+            && let Some(g) = &self.graph
             && !resolve::path_name(&path).starts_with("$crate::")
         {
-            imports.binding(
-                &path.to_string(),
+            let range = self
+                .source_range(parent, path.syntax().text_range())
+                .unwrap_or_else(|| self.parents(parent).last().unwrap_or(at).range());
+            imports.query(
+                g.scope(),
+                range,
+                &resolve::path_name(&path),
                 Namespace::Macro,
-                &binding,
-                |destination| {
-                    self.resolve(0, destination, &path)
-                        .is_ok_and(|b| binding.same_target(&b))
-                },
             )?;
+            imports.macro_declaration(&path.to_string(), &definition)?;
         }
-        let mut definition = binding.declaration;
         let input = call.token_tree().ok_or("macro call has no arguments")?;
         let origin = Origin {
             file: INPUT,
@@ -541,24 +495,12 @@ impl Macros {
                 let Some(imports) = imports.as_deref_mut() else {
                     return Ok(());
                 };
-                if let Some(r) = input_range
-                    && imports.query(
-                        &self.definitions,
-                        r,
-                        name,
-                        Namespace::Value,
-                        self.graph.as_ref().map(|g| &g.scope),
-                    )?
-                {
-                    return Ok(());
+                if let Some(g) = &self.graph {
+                    let range = input_range
+                        .unwrap_or_else(|| self.parents(parent).last().unwrap_or(at).range());
+                    imports.query(g.scope(), range, name, Namespace::Value)?;
                 }
-                imports.reference(
-                    &self.definitions,
-                    at,
-                    self.parents(parent),
-                    name,
-                    Namespace::Value,
-                )
+                Ok(())
             })?;
         }
         self.views.push(View {

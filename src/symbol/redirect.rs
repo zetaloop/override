@@ -127,7 +127,14 @@ pub(crate) fn redirect(selected: Selected<'_>, target: &str) -> Result<()> {
         let mut choices = Vec::new();
         for (_, v) in &variants {
             if !choices.iter().any(|(_, s)| s == v) {
-                let when=guard(variants.iter().map(|(f,s)|(*f,s==v))).ok_or_else(||format!("`{}` at {:?} refers to different declarations in targets without a distinguishing caller cfg",r.node,r.range()))?;
+                let facts = variants.iter().map(|(f, s)| (*f, s == v));
+                let when = guard(facts).ok_or_else(|| {
+                    format!(
+                        "`{}` at {:?} has different targets for the same caller cfg",
+                        r.node,
+                        r.range()
+                    )
+                })?;
                 choices.push((when, v.clone()));
             }
         }
@@ -202,7 +209,8 @@ fn write(source: &mut Source, hit: &Hit, replacement: &ast::Path, target: &str) 
                 .segment()
                 .is_none_or(|segment| segment.generic_arg_list().is_none())
         })
-        .map(|(owner, arguments)| resolve::type_text(source, &owner, arguments.syntax(), &[]));
+        .map(|(owner, arguments)| resolve::type_text(source, &owner, arguments.syntax()))
+        .transpose()?;
     let rewritten =
         arguments.map(|arguments| format!("{target}::{}", arguments.trim_start_matches("::")));
     let target = rewritten.as_deref().unwrap_or(target);

@@ -266,24 +266,18 @@ impl Selected<'_> {
         let mut position = self.insertion()?;
         let arm = fragment::arm(declaration, self.source.edition)?;
         if position.is_none()
-            && (arm.guard().is_some()
-                || !arm.pat().is_some_and(|pattern| {
-                    crate::symbol::catch_all(self.source, &self.location, &pattern)
-                }))
             && let Some(last) = ast::MatchExpr::cast(self.location.node.clone())
-                .and_then(|expression| expression.match_arm_list())
+                .and_then(|m| m.match_arm_list())
                 .and_then(|list| list.arms().last())
             && last.guard().is_none()
-            && last
-                .pat()
-                .zip(last.expr())
-                .is_some_and(|(pattern, expression)| {
-                    crate::symbol::catch_all(
-                        self.source,
-                        &self.location.at(expression.syntax().clone()),
-                        &pattern,
-                    )
-                })
+            && let Some(last_pat) = last.pat()
+            && crate::symbol::catch_all(self.source, &self.location, &last_pat)?
+            && (arm.guard().is_some()
+                || !crate::symbol::catch_all(
+                    self.source,
+                    &self.location,
+                    &arm.pat().ok_or("match arm has no pattern")?,
+                )?)
         {
             position = Some((self.location.at(last.syntax().clone()), Edge::Before));
         }
@@ -1148,9 +1142,8 @@ impl Selected<'_> {
                 } else {
                     ast::Impl::cast(owner.clone())
                         .and_then(|i| i.trait_())
-                        .map(|t| {
-                            resolve::type_text(self.source, &location.at(owner), t.syntax(), &[])
-                        })
+                        .map(|t| resolve::type_text(self.source, &location.at(owner), t.syntax()))
+                        .transpose()?
                 };
                 trait_.map_or_else(
                     || format!("Self::{name}"),
@@ -1369,7 +1362,9 @@ impl Selected<'_> {
                 .ok_or("control-flow declaration scope is missing after extraction")?;
             let name = declaration.name().ok_or("control-flow type has no name")?;
             let scope = location.node.parent().ok_or("declaration has no parent")?;
-            if crate::symbol::declares_type(&source, &location.at(scope), name.text()) {
+            if crate::expand::CallGraph::for_source(&source, &location)?
+                .is_some_and(|g| g.declares_type(&location.at(scope.clone()), name.text()))
+            {
                 return Err(format!("control-flow type `{}` already exists", name.text()).into());
             }
             let position = (location.clone(), Edge::Before);
@@ -1500,10 +1495,6 @@ fn check_extraction_call(
         .and_then(ast::Fn::cast)
         .ok_or("extracted function has no declaration")?;
     let name = helper.name().ok_or("extracted function has no name")?;
-    let defs = resolve::declarations(source)
-        .into_iter()
-        .map(|(_, d)| d)
-        .collect::<Vec<_>>();
     if let Some(call) = ast::MethodCallExpr::cast(site.node.clone()) {
         if let Some(decl) =
             crate::expand::CallGraph::for_source(source, site)?.and_then(|g| g.callable(site))
@@ -1526,22 +1517,17 @@ fn check_extraction_call(
         .filter_map(crate::symbol::statement_macro)
         .map(|m| site.at(m.syntax().clone()))
         .collect::<Vec<_>>();
-    let shadow = if calls.is_empty() {
-        crate::symbol::shadow(&defs, site, &function, name.text())
-            .map(|(kind, d)| (kind, d.range()))
-    } else {
-        let target = ast::CallExpr::cast(site.node.clone())
-            .and_then(|c| c.expr())
-            .ok_or("extracted call has no target")?;
-        crate::expand::Scope::block_call(
-            source,
-            &function,
-            site.at(target.syntax().clone()).range(),
-            name.text(),
-            site.at(helper.syntax().clone()).range(),
-            &calls,
-        )?
-    };
+    let target = ast::CallExpr::cast(site.node.clone())
+        .and_then(|c| c.expr())
+        .ok_or("extracted call has no target")?;
+    let shadow = crate::expand::Scope::block_call(
+        source,
+        &function,
+        site.at(target.syntax().clone()).range(),
+        name.text(),
+        site.at(helper.syntax().clone()).range(),
+        &calls,
+    )?;
     if let Some((kind, mut range)) = shadow {
         if range.start() > site.range().start() && function.range().contains_range(range) {
             let end = function.range().end();
@@ -1550,7 +1536,9 @@ fn check_extraction_call(
                 original_end - (end - range.end()),
             );
         }
-        return Err(format!("cannot call extracted block-local function `{name}`: {kind} `{name}` at {range:?} shadows it at the call site").into());
+        let message =
+            format!("{kind} `{name}` at {range:?} shadows the extracted block-local function");
+        return Err(message.into());
     }
     Ok(())
 }
