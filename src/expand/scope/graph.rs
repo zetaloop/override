@@ -922,7 +922,7 @@ impl CallGraph {
             );
         }
         let cwd = Arc::new(base_db::AbsPathBuf::assert_utf8(
-            std::env::current_dir().ok()?,
+            if cfg!(windows) { "C:/" } else { "/" }.into(),
         ));
         let mut lease = Lease::acquire(library);
         let Model {
