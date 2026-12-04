@@ -1,4 +1,4 @@
-use super::scope::{File, Session, Unit};
+use super::scope::{File, Unit};
 use crate::condition::{Case, Predicate};
 use crate::{Result, Source};
 use base_db::{AbsPathBuf, VfsPath};
@@ -8,13 +8,16 @@ use ra_ap_syntax::{
     ast::{HasAttrs, HasName},
 };
 use std::{
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
     fmt, fs,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
 use crate::sources::Input;
+
+pub(crate) type Parsed = RefCell<HashMap<(PathBuf, Edition), (Rc<str>, SyntaxNode)>>;
 
 #[derive(Debug)]
 pub(crate) struct Site {
@@ -74,7 +77,7 @@ impl Input {
                 root,
                 edition,
                 Some((&edited, source)),
-                &source.session,
+                &self.parsed,
             )?
             .into();
             let mut routes = BTreeMap::<_, Vec<Predicate>>::new();
@@ -144,7 +147,7 @@ impl Input {
                     }
                     files
                 } else {
-                    Modules::load(&dir, root, edition, None, &src.session)?
+                    Modules::load(&dir, root, edition, None, &self.parsed)?
                 };
                 let kind = if target.is_custom_build() {
                     base_db::TargetKind::BuildScript
@@ -312,7 +315,7 @@ impl Input {
 struct Modules<'a> {
     directory: &'a Path,
     edited: Option<(&'a Path, &'a Source)>,
-    session: &'a Session,
+    parsed: &'a Parsed,
     edition: Edition,
     files: Vec<File>,
     stack: Vec<PathBuf>,
@@ -325,13 +328,13 @@ impl<'a> Modules<'a> {
         root: &Path,
         edition: Edition,
         edited: Option<(&'a Path, &'a Source)>,
-        session: &'a Session,
+        parsed: &'a Parsed,
     ) -> Result<Vec<File>> {
         let mut modules = Self {
             directory,
             edition,
             edited,
-            session,
+            parsed,
             files: Vec::new(),
             stack: Vec::new(),
             canonical: BTreeMap::new(),
@@ -362,8 +365,19 @@ impl<'a> Modules<'a> {
             Some((current, s)) if current == abs => (None, s.root.clone()),
             _ => {
                 let raw = fs::read_to_string(&path)?;
-                let (rc, node) = self.session.parse(&abs, self.edition, raw);
-                (Some(rc), node)
+                let mut parsed = self.parsed.borrow_mut();
+                let key = (abs.clone(), self.edition);
+                let (text, node) = match parsed.get(&key) {
+                    Some((text, node)) if text.as_ref() == raw => (text.clone(), node.clone()),
+                    _ => {
+                        let node =
+                            ra_ap_syntax::SourceFile::parse(&raw, self.edition).syntax_node();
+                        let text: Rc<str> = raw.into();
+                        parsed.insert(key, (text.clone(), node.clone()));
+                        (text, node)
+                    }
+                };
+                (Some(text), node)
             }
         };
         self.stack.push(abs);

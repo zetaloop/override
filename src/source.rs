@@ -9,7 +9,6 @@ use crate::{Boundary, Result, Selector, flow, fragment, resolve::method::Target,
 
 #[derive(Clone)]
 pub struct Source {
-    pub(crate) session: crate::expand::Session,
     pub(crate) dependencies: Vec<(String, std::rc::Rc<Source>)>,
     #[cfg(feature = "build")]
     pub(crate) input: Option<crate::sources::Input>,
@@ -24,7 +23,6 @@ pub struct Source {
 impl Source {
     pub fn parse(text: &str, edition: Edition) -> Result<Self> {
         Ok(Self {
-            session: Default::default(),
             dependencies: Vec::new(),
             #[cfg(feature = "build")]
             input: None,

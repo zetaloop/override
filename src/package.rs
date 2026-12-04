@@ -11,7 +11,6 @@ use crate::{Config, Edition, Result};
 pub struct Package {
     pub(crate) graph: Arc<Metadata>,
     pub(crate) index: usize,
-    pub(crate) model: crate::expand::Model,
     pub(crate) config: Option<Arc<BTreeMap<String, SourceConfigValue>>>,
 }
 
@@ -44,7 +43,6 @@ impl Package {
             .ok_or_else(|| format!("Cargo metadata has no package `{id}`"))?;
         Ok(Self {
             graph: Arc::new(graph),
-            model: Default::default(),
             index,
             config: None,
         })
@@ -217,7 +215,6 @@ impl Package {
         match candidates.as_slice() {
             [index] => Ok(Some(Self {
                 graph: self.graph.clone(),
-                model: self.model.clone(),
                 index: *index,
                 config: self.config.clone(),
             })),

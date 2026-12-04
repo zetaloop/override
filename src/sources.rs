@@ -19,7 +19,7 @@ const MARKER: &str = ".override-source";
 
 pub struct Sources {
     target: Option<Target>,
-    session: crate::expand::Session,
+    parsed: std::rc::Rc<crate::expand::cargo::Parsed>,
     package: Package,
     directory: PathBuf,
     edition: Edition,
@@ -204,7 +204,7 @@ impl Package {
         }
         Ok(Sources {
             target: None,
-            session: crate::expand::Session::from(self.model.clone()),
+            parsed: Default::default(),
             package: self.clone(),
             directory: destination,
             edition: self.edition()?,
@@ -240,8 +240,8 @@ impl Sources {
     fn source(&self, path: &Path) -> Result<(String, Source)> {
         let original = fs::read_to_string(path)?;
         let mut source = Source::parse(&original, self.edition)?;
-        source.session = self.session.clone();
         source.input = Some(Input {
+            parsed: self.parsed.clone(),
             package: self.package.clone(),
             target: self.target.clone(),
             directory: self.directory.clone(),
@@ -287,6 +287,7 @@ fn relative_path(path: &Path) -> Result<()> {
 
 #[derive(Clone)]
 pub(crate) struct Input {
+    pub parsed: std::rc::Rc<crate::expand::cargo::Parsed>,
     pub package: Package,
     pub target: Option<Target>,
     pub directory: PathBuf,

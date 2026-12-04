@@ -17,9 +17,7 @@ mod builtin;
 pub(crate) mod cargo;
 mod project;
 mod scope;
-#[cfg(feature = "build")]
-pub(crate) use scope::Model;
-pub(crate) use scope::{CallGraph, Scope, Session};
+pub(crate) use scope::{CallGraph, Scope};
 
 const INPUT: u32 = 0;
 const DEFINITION: u32 = 1;
@@ -175,9 +173,7 @@ impl Macros {
     }
 
     pub fn finish(&mut self) {
-        if self.graph.as_ref().is_some_and(CallGraph::is_shared) {
-            self.graph = None;
-        }
+        self.graph = None;
     }
 
     fn ensure_mounted_graph(&mut self, source: &Source, at: &Location) -> Result<()> {
