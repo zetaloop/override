@@ -1,5 +1,6 @@
 mod fields;
 mod imports;
+mod macros;
 
 use super::*;
 use crate::condition::{Case, Sysroot};
@@ -1186,109 +1187,6 @@ impl CallGraph {
         }
     }
 
-    pub(crate) fn crate_macro(&self, origin: &Location, name: &str) -> Option<Location> {
-        use hir_def::resolver::HasResolver;
-        let db: &Db = &self.scope.db;
-        let k = self.crates[self
-            .inventory
-            .iter()
-            .position(|i| i.owner == origin.krate)?];
-        let path = ModPath::from_segments(
-            PathKind::DollarCrate(k),
-            name.split("::").map(Name::new_root),
-        );
-        let def = crate_def_map(db, k)
-            .root_module_id()
-            .resolver(db)
-            .resolve_path_as_macro_def(db, &path, None)?;
-        self.macro_definition(def)
-    }
-
-    pub(crate) fn macro_at(&self, at: &Location, name: &str) -> Option<Location> {
-        let db: &Db = &self.scope.db;
-        self.observe(0, name, at, Some(Namespace::Macro));
-        let path = import_path(db, name, at.edition)?;
-        let scope = self
-            .scope
-            .context(
-                self.scope.positions.model(at.range()),
-                &Name::new_root(name.rsplit("::").next()?),
-            )
-            .and_then(|v| v.0);
-        let resolver = resolver_for_scope(db, self.scope.owner?, scope);
-        self.macro_definition(resolver.resolve_path_as_macro_def(db, &path, None)?)
-    }
-
-    pub fn binding(
-        &self,
-        parent: Option<hir_expand::MacroCallId>,
-        original: bool,
-        call: &ast::MacroCall,
-        origin: &Location,
-    ) -> Option<(Location, Option<hir_expand::MacroCallId>)> {
-        use hir_def::resolver::HasResolver;
-        use hir_expand::HirFileId;
-        let db: &Db = &self.scope.db;
-        let (_, map) = Body::with_source_map(db, self.scope.owner?);
-        let id = if original {
-            self.scope
-                .source_call(call)
-                .and_then(|call| self.scope.call_id(&call))
-        } else {
-            parent.and_then(|p| map.expansion(InFile::new(HirFileId::from(p), call)))
-        };
-        let text = crate::resolve::path_name(&call.path()?);
-        let from = self
-            .inventory
-            .iter()
-            .position(|u| u.owner == origin.krate)?;
-        let mut origin = origin.clone();
-        if original && origin.module.is_empty() {
-            origin.module = self
-                .files
-                .get(&self.caller.file_id(db))
-                .map(|(m, _)| m.clone())
-                .unwrap_or_default();
-        }
-        self.observe(from, &text, &origin, Some(Namespace::Macro));
-        let def = if let Some(id) = id {
-            id.loc(db).def
-        } else if let Some(tail) = text.strip_prefix("$crate::") {
-            let krate = self.crates[from];
-            let path = ModPath::from_segments(
-                PathKind::DollarCrate(krate),
-                tail.split("::").map(Name::new_root),
-            );
-            crate_def_map(db, krate)
-                .root_module_id()
-                .resolver(db)
-                .resolve_path_as_macro_def(db, &path, None)?
-        } else if original
-            && text.contains("::")
-            && call
-                .syntax()
-                .ancestors()
-                .filter_map(ast::StmtList::cast)
-                .all(|list| {
-                    !list.syntax().children().any(|n| {
-                        ast::Item::can_cast(n.kind()) || crate::symbol::statement_macro(n).is_some()
-                    })
-                })
-        {
-            // With no intervening block items a qualified macro path has the same binding in the enclosing module.
-            let path = ModPath::from_src(db, call.path()?, &mut |_| {
-                span::SyntaxContext::root(origin.edition)
-            })?;
-            self.scope
-                .owner?
-                .resolver(db)
-                .resolve_path_as_macro_def(db, &path, None)?
-        } else {
-            return None;
-        };
-        Some((self.macro_definition(def)?, id))
-    }
-
     fn macro_definition(&self, def: hir_expand::MacroDefId) -> Option<Location> {
         use hir_expand::MacroDefKind;
         let db: &Db = &self.scope.db;
@@ -1894,10 +1792,4 @@ impl CallGraph {
             obs.resolve_path(from, &scope_mod, local_fn.as_deref(), raw, namespace);
         }
     }
-}
-
-fn import_path(db: &Db, text: &str, edition: ra_ap_syntax::Edition) -> Option<ModPath> {
-    let root = crate::fragment::file(&format!("use {text};"), edition).ok()?;
-    let path = crate::fragment::one::<ast::UseTree>(&root).ok()?.path()?;
-    ModPath::from_src(db, path, &mut |_| span::SyntaxContext::root(edition))
 }

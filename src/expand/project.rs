@@ -1,125 +1,105 @@
-use ra_ap_syntax::{
-    AstNode, Edition, SyntaxKind, SyntaxNode, SyntaxTreeBuilder, TextRange, TextSize,
-};
-use span::{EditionedFileId, FileId, Span};
+use super::{Macros, Position, View, tokens};
+use crate::{Result, flow::Edit, fragment};
+use hir_expand::tt;
+use ra_ap_syntax::{AstNode, Edition, SyntaxKind, SyntaxTreeBuilder, TextRange, TextSize, ast};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 use syntax_bridge::{DocCommentDesugarMode, SpanMapper};
 
-use super::{GENERATED, INPUT, Macros, Origin, View, span_at, tokens, transcribe};
-use crate::{Result, flow::Edit};
-use std::ops::Range;
-
-const INSERTED: u32 = 3;
-
-enum From {
-    Token(TextSize),
-    Inserted(Span),
-}
-
-struct Ranges<'a> {
-    original: &'a dyn SpanMapper,
-    ends: Vec<(TextSize, From)>,
-}
-
-impl SpanMapper for Ranges<'_> {
-    fn span_for(&self, range: TextRange) -> Span {
-        let i = self.ends.partition_point(|(end, _)| *end <= range.start());
-        match self.ends[i].1 {
-            From::Inserted(span) => span,
-            From::Token(old) => {
-                let start = if i == 0 { 0.into() } else { self.ends[i - 1].0 };
-                self.original.span_for((range - start) + old)
-            }
+fn merge(edits: &mut Vec<Edit>, e: Edit) -> Result<()> {
+    if let Some(existing) = edits.iter().find(|v| v.token == e.token) {
+        if *existing != e {
+            return Err("the same argument needs different rewrites".into());
         }
+    } else {
+        edits.push(e);
     }
+    Ok(())
 }
 
-fn edited_tree(
-    node: &SyntaxNode,
-    edits: &[Edit],
-    origins: &dyn SpanMapper,
-    site: Span,
-    edition: Edition,
-) -> tt::TopSubtree {
-    let mut tree = SyntaxTreeBuilder::default();
-    tree.start_node(SyntaxKind::TOKEN_TREE);
-    let mut ends = Vec::new();
-    let mut end = TextSize::new(0);
-    let mut emit = |kind, text: &str, origin| {
-        tree.token(kind, text);
-        end += TextSize::of(text);
-        ends.push((end, origin));
-    };
-    for token in tokens(node) {
-        let start = token.text_range().start();
-        if let Some(edit) = edits.iter().find(|e| e.token == token) {
-            let mut span = origins.span_for(token.text_range());
-            span.anchor.file_id =
-                EditionedFileId::new(FileId::from_raw(INSERTED), span.anchor.file_id.edition());
-            for (part, original, range) in [
-                (&edit.before, false, TextRange::empty(span.range.start())),
-                (&edit.value, edit.value == token.text(), span.range),
-                (&edit.after, false, TextRange::empty(span.range.end())),
+struct Changes<'a> {
+    file: &'a base_db::VfsPath,
+    parts: Vec<(TextRange, TextSize)>,
+}
+impl<'a> Changes<'a> {
+    fn apply(file: &'a base_db::VfsPath, text: &mut String, edits: &[Edit]) -> Self {
+        let mut parts = Vec::new();
+        let mut old = TextSize::default();
+        let mut new = old;
+        for e in edits {
+            let r = e.token.text_range();
+            new += r.start() - old;
+            for (value, len, changed) in [
+                (&e.before, TextSize::default(), true),
+                (&e.value, r.len(), e.token.text() != e.value),
+                (&e.after, TextSize::default(), true),
             ] {
-                if original {
-                    emit(token.kind(), token.text(), From::Token(start));
-                } else {
-                    let lexed = parser::LexedStr::new(edition, part);
-                    for i in 0..lexed.len() {
-                        emit(
-                            lexed.kind(i),
-                            lexed.text(i),
-                            From::Inserted(Span { range, ..span }),
-                        );
+                let range = TextRange::at(new, TextSize::of(value));
+                if changed && (!range.is_empty() || len != 0.into()) {
+                    parts.push((range, len));
+                }
+                new = range.end();
+            }
+            old = r.end();
+        }
+        for e in edits.iter().rev() {
+            text.replace_range(Range::<usize>::from(e.token.text_range()), &e.text());
+        }
+        Self { file, parts }
+    }
+    fn original(&self, mut p: Position) -> (Position, bool) {
+        let mut inserted = false;
+        if p.file.as_ref() == self.file {
+            for &(r, len) in self.parts.iter().rev() {
+                let old = TextRange::at(r.start(), len);
+                if p.range.start() >= r.end() {
+                    p.range = p.range - r.len() + len;
+                } else if p.range.end() > r.start() {
+                    if r.contains_range(p.range) {
+                        p.range = old;
+                        inserted = true;
+                    } else {
+                        let end = if p.range.end() >= r.end() {
+                            p.range.end() - r.len() + len
+                        } else {
+                            old.end()
+                        };
+                        p.range = TextRange::new(p.range.start().min(r.start()), end);
                     }
                 }
             }
-        } else {
-            emit(token.kind(), token.text(), From::Token(start));
         }
+        (p, inserted)
     }
-    tree.finish_node();
-    syntax_bridge::syntax_node_to_token_tree(
-        &tree.finish().syntax_node(),
-        Ranges {
-            original: origins,
-            ends,
-        },
-        site,
-        DocCommentDesugarMode::Mbe,
-    )
 }
 
 impl View {
-    fn input_edits(&self, edit: &Edit) -> Result<Vec<Edit>> {
-        let token = &edit.token;
-        let range = token.text_range();
-        let map = &self.expansion.map;
-        let mut spans = map.spans_for_range(range);
-        let first = span_at(map, range.start()).ok_or("expanded token has no span")?;
-        let last =
-            span_at(map, range.end() - TextSize::new(1)).ok_or("expanded token has no span")?;
-        if first.anchor.file_id.file_id().index() != INPUT
-            || last.anchor.file_id != first.anchor.file_id
-            || spans.any(|s| s.anchor.file_id != first.anchor.file_id)
+    fn edits_to_source(
+        &self,
+        input: &ast::TokenTree,
+        file: &Rc<base_db::VfsPath>,
+        e: &Edit,
+    ) -> Result<Vec<Edit>> {
+        let pos = self
+            .range(e.token.text_range())
+            .filter(|p| p.file == *file && input.syntax().text_range().contains_range(p.range))
+            .ok_or_else(|| {
+                format!(
+                    "`{}` comes from the macro definition or builtin, not the call arguments",
+                    e.token
+                )
+            })?;
+        let r = pos.range;
+        let start = input.syntax().token_at_offset(r.start()).right_biased();
+        let parts = std::iter::successors(start, |t| t.next_token())
+            .take_while(|t| r.contains_range(t.text_range()))
+            .collect::<Vec<_>>();
+        if parts.is_empty() || parts.iter().map(|t| t.text()).collect::<String>() != e.token.text()
         {
             return Err(format!(
-                "`{token}` comes from the macro definition or builtin, not the call arguments"
+                "`{}` does not correspond to its original argument tokens",
+                e.token
             )
             .into());
-        }
-        let input = first.range.cover(last.range);
-        let start = self
-            .input
-            .syntax()
-            .token_at_offset(input.start())
-            .right_biased();
-        let parts = std::iter::successors(start, |t| t.next_token())
-            .take_while(|t| input.contains_range(t.text_range()))
-            .collect::<Vec<_>>();
-        if parts.is_empty() || parts.iter().map(|t| t.text()).collect::<String>() != token.text() {
-            return Err(
-                format!("`{token}` does not correspond to its original argument tokens").into(),
-            );
         }
         let last = parts.len() - 1;
         Ok(parts
@@ -127,19 +107,19 @@ impl View {
             .enumerate()
             .filter_map(|(i, t)| {
                 let before = if i == 0 {
-                    edit.before.clone()
+                    e.before.clone()
                 } else {
                     String::new()
                 };
                 let after = if i == last {
-                    edit.after.clone()
+                    e.after.clone()
                 } else {
                     String::new()
                 };
-                let value = if edit.value == token.text() {
-                    t.text().to_owned()
+                let value = if e.value == e.token.text() {
+                    t.to_string()
                 } else if i == 0 {
-                    edit.value.clone()
+                    e.value.clone()
                 } else {
                     String::new()
                 };
@@ -154,6 +134,91 @@ impl View {
     }
 }
 
+#[derive(Default)]
+struct Marks(HashMap<(Option<Position>, bool), u32>);
+impl Marks {
+    fn span(&mut self, p: Option<Position>, inserted: bool, edition: Edition) -> span::Span {
+        let next = self.0.len() as u32;
+        let id = *self.0.entry((p, inserted)).or_insert(next);
+        span::Span {
+            range: TextRange::empty(id.into()),
+            anchor: span::SpanAnchor {
+                file_id: span::EditionedFileId::new(span::FileId::from_raw(0), edition),
+                ast_id: span::ROOT_ERASED_FILE_AST_ID,
+            },
+            ctx: span::SyntaxContext::root(edition),
+        }
+    }
+}
+struct Spans(Vec<(TextSize, span::Span)>);
+impl SpanMapper for Spans {
+    fn span_for(&self, range: TextRange) -> span::Span {
+        self.0[self.0.partition_point(|(end, _)| *end <= range.start())].1
+    }
+}
+
+fn tree(
+    v: &View,
+    edits: &[Edit],
+    candidate: Option<&Changes<'_>>,
+    marks: &mut Marks,
+    edition: Edition,
+) -> tt::TopSubtree {
+    let mut tree = SyntaxTreeBuilder::default();
+    tree.start_node(SyntaxKind::TOKEN_TREE);
+    let mut ends = Vec::new();
+    let mut end = TextSize::default();
+    let mut emit = |kind, text: &str, span| {
+        tree.token(kind, text);
+        end += TextSize::of(text);
+        ends.push((end, span));
+    };
+    for t in tokens(&v.root) {
+        let pos = v.range(t.text_range());
+        let change = edits.iter().find(|e| e.token == t);
+        let (before, value, after) = change.map_or(("", t.text(), ""), |e| {
+            (e.before.as_str(), e.value.as_str(), e.after.as_str())
+        });
+        for (part, text) in [(0, before), (1, value), (2, after)] {
+            if text.is_empty() {
+                continue;
+            }
+            if part == 1 && text == t.text() {
+                let (p, inserted) = match (candidate, pos.clone()) {
+                    (Some(c), Some(p)) => {
+                        let (p, n) = c.original(p);
+                        (Some(p), n)
+                    }
+                    (_, p) => (p, false),
+                };
+                emit(t.kind(), text, marks.span(p, inserted, edition));
+            } else {
+                let p = pos.clone().map(|mut p| {
+                    p.range = match part {
+                        0 => TextRange::empty(p.range.start()),
+                        2 => TextRange::empty(p.range.end()),
+                        _ => p.range,
+                    };
+                    p
+                });
+                let span = marks.span(p, true, edition);
+                let lex = parser::LexedStr::new(edition, text);
+                for i in 0..lex.len() {
+                    emit(lex.kind(i), lex.text(i), span);
+                }
+            }
+        }
+    }
+    tree.finish_node();
+    let site = marks.span(None, false, edition);
+    syntax_bridge::syntax_node_to_token_tree(
+        &tree.finish().syntax_node(),
+        Spans(ends),
+        site,
+        DocCommentDesugarMode::Mbe,
+    )
+}
+
 impl Macros {
     pub fn project_call(
         &self,
@@ -161,119 +226,114 @@ impl Macros {
         edits: &[Vec<Edit>],
         common: &[Edit],
     ) -> Result<Vec<Edit>> {
-        let mut subtree: Vec<_> = group
-            .clone()
-            .map(|i| edits.get(i).cloned().unwrap_or_default())
-            .collect();
-        for i in group.clone().rev() {
-            let changes = subtree.pop().unwrap();
+        let root = &self.views[group.start - 1];
+        let file = self.file.as_ref().unwrap();
+        let src = self.source.as_ref().unwrap();
+        let mut input = common.to_vec();
+        for i in group.clone() {
+            for e in edits.get(i).into_iter().flatten() {
+                for p in self.views[i - 1].edits_to_source(&root.input, file, e)? {
+                    merge(&mut input, p)?;
+                }
+            }
+        }
+        if input.is_empty() {
+            return Ok(input);
+        }
+        input.sort_by_key(|e| e.token.text_range().start());
+        let mut text = src.to_string();
+        let old = TextSize::of(&text);
+        let patch = Changes::apply(file, &mut text, &input);
+        let end = TextSize::of(&text) - (old - root.site.range().end());
+        let mut source = src.clone();
+        source.root = fragment::file(&text, src.edition)?;
+        let range = TextRange::new(root.site.range().start(), end);
+        let call = ra_ap_syntax::algo::find_node_at_range::<ast::MacroCall>(&source.root, range)
+            .filter(|m| m.syntax().text_range() == range)
+            .ok_or("edited arguments no longer form the original macro call")?;
+        let at = crate::source::Location {
+            root: source.root.clone(),
+            node: call.syntax().clone(),
+            ..root.site.clone()
+        };
+        let mut next = Macros::default();
+        for i in group.clone() {
             let v = &self.views[i - 1];
-            let name = v.site.node.to_string();
-            let mut input = Vec::<Edit>::new();
-            for e in &changes {
-                for projected in v
-                    .input_edits(e)
-                    .map_err(|err| format!("cannot rewrite `{name}`: {err}"))?
-                {
-                    if let Some(existing) = input.iter().find(|e| e.token == projected.token) {
-                        if *existing != projected {
-                            return Err(format!(
-                                "`{name}` needs different edits to the same input token"
-                            )
-                            .into());
-                        }
-                    } else {
-                        input.push(projected);
-                    }
-                }
+            let (parent, site, call) = if i == group.start {
+                (0, at.clone(), call.clone())
+            } else {
+                let parent = v.parent - group.start + 1;
+                let old = &self.views[v.parent - 1];
+                let pos = old
+                    .root
+                    .descendants()
+                    .filter_map(ast::MacroCall::cast)
+                    .position(|c| c.syntax() == &v.site.node)
+                    .ok_or("nested call has no parent expansion")?;
+                let c = next.views[parent - 1]
+                    .root
+                    .descendants()
+                    .filter_map(ast::MacroCall::cast)
+                    .nth(pos)
+                    .ok_or("rewriting arguments removed a nested call")?;
+                (parent, at.at(c.syntax().clone()), c)
+            };
+            let (index, _) = next.expand(&source, parent, &site, &call, None)?;
+            let new = &next.views[index - 1];
+            if v.definition.krate != new.definition.krate
+                || v.definition.module != new.definition.module
+                || v.definition_at != patch.original(new.definition_at.clone()).0
+                || v.arm != new.arm
+            {
+                return Err(
+                    format!("rewriting `{}` selects a different macro rule", v.site.node).into(),
+                );
             }
-            if !common.is_empty() {
-                for token in tokens(v.input.syntax()) {
-                    let Some(range) = self.source_range(v.parent, token.text_range()) else {
-                        continue;
-                    };
-                    let Some(edit) = common
-                        .iter()
-                        .find(|e| e.token.text_range() == range && e.token.text() == token.text())
-                    else {
-                        continue;
-                    };
-                    let projected = Edit {
-                        token,
-                        ..edit.clone()
-                    };
-                    if let Some(old) = input.iter().find(|old| old.token == projected.token) {
-                        if *old != projected {
-                            return Err(format!("common edit conflicts in {name}").into());
-                        }
-                    } else {
-                        input.push(projected)
-                    }
-                }
-            }
-            if input.is_empty() {
-                if i == group.start {
-                    return Ok(input);
-                }
-                continue;
-            }
-            if v.expansion.reads_tokens {
+            if v.observes_input && v.input.to_string() != new.input.to_string() {
                 return Err(format!(
-                    "rewriting `{name}` changes the tokens observed by the builtin"
+                    "rewriting `{}` changes the tokens observed by the builtin",
+                    v.site.node
                 )
                 .into());
             }
-            let parent = v
-                .parent
-                .checked_sub(1)
-                .map(|p| &self.views[p].expansion.map);
-            let origin = Origin {
-                file: INPUT,
-                edition: v.site.edition,
-                parent,
-            };
-            let path = ra_ap_syntax::ast::MacroCall::cast(v.site.node.clone())
-                .and_then(|c| c.path())
-                .ok_or("macro call has no path")?;
-            let edition = origin
-                .span_for(path.syntax().text_range())
-                .ctx
-                .edition(&self.db);
-            let site = Origin {
-                file: GENERATED,
-                edition,
-                parent: None,
+            let mut expected = edits.get(i).cloned().unwrap_or_default();
+            for c in group.clone().filter_map(|child| {
+                let c = &self.views[child - 1];
+                (c.parent == i).then_some(c)
+            }) {
+                for t in tokens(c.input.syntax()) {
+                    let Some(p) = v.range(t.text_range()).filter(|p| p.file == *file) else {
+                        continue;
+                    };
+                    if let Some(e) = input
+                        .iter()
+                        .find(|e| e.token.text_range() == p.range && e.token.text() == t.text())
+                    {
+                        merge(
+                            &mut expected,
+                            Edit {
+                                token: t,
+                                ..e.clone()
+                            },
+                        )?;
+                    }
+                }
             }
-            .span_for(path.syntax().text_range());
-            let args = edited_tree(v.input.syntax(), &input, &origin, site, edition);
-            let actual = transcribe(&self.db, &v.rule, &args, &v.site.node, site)
-                .map_err(|e| format!("rewriting `{name}` changes its expansion: {e}"))?;
-            if actual.arm != v.expansion.arm {
-                return Err(format!("rewriting `{name}` selects a different macro rule").into());
-            }
-            let expected =
-                edited_tree(&v.expansion.root, &changes, &v.expansion.map, site, edition);
-            let result = syntax_bridge::syntax_node_to_token_tree(
-                &actual.root,
-                &actual.map,
-                site,
-                DocCommentDesugarMode::Mbe,
-            );
-            if !result
+            let mut marks = Marks::default();
+            let expected = tree(v, &expected, None, &mut marks, at.edition);
+            let actual = tree(new, &[], Some(&patch), &mut marks, at.edition);
+            if !expected
                 .as_token_trees()
                 .iter_flat_tokens()
-                .eq(expected.as_token_trees().iter_flat_tokens())
+                .eq(actual.as_token_trees().iter_flat_tokens())
             {
                 return Err(format!(
-                    "rewriting `{name}` would also change other tokens in its expansion"
+                    "rewriting `{}` would also change other tokens in its expansion",
+                    v.site.node
                 )
                 .into());
             }
-            if i == group.start {
-                return Ok(input);
-            }
-            subtree[v.parent - group.start].extend(input);
         }
-        unreachable!("a macro expansion has a root view")
+        Ok(input)
     }
 }

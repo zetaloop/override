@@ -175,29 +175,6 @@ fn in_source<N: AstNode>(
     nodes.next().is_none().then_some(first)
 }
 
-fn corresponding<N: AstNode>(from: &SyntaxNode, to: &SyntaxNode, range: TextRange) -> Option<N> {
-    let tokens = |root: &SyntaxNode| {
-        root.descendants_with_tokens()
-            .filter_map(|e| e.into_token())
-            .filter(|t| !t.kind().is_trivia())
-    };
-    let mut dest = tokens(to);
-    let mut mapped = None::<TextRange>;
-    for a in tokens(from) {
-        let b = dest.next()?;
-        if a.kind() != b.kind() || a.text() != b.text() {
-            return None;
-        }
-        if range.contains_range(a.text_range()) {
-            mapped = Some(mapped.map_or(b.text_range(), |r| r.cover(b.text_range())));
-        }
-    }
-    if dest.next().is_some() {
-        return None;
-    }
-    at_range(to, mapped?)
-}
-
 fn target_type<'db>(
     sema: &hir::Semantics<'db, Db>,
     root: &SyntaxNode,
@@ -442,28 +419,11 @@ impl Scope {
         let db: &Db = &self.db;
         hir::attach_db(db, || {
             let sema = hir::Semantics::new(db);
-            let mut root = sema.parse_or_expand(self.file);
-            let mut from = None;
-            let chain = std::iter::successors(view.checked_sub(1), |i| {
-                macros.views[*i].parent.checked_sub(1)
-            })
-            .collect::<Vec<_>>();
-            for index in chain.into_iter().rev() {
-                let v = &macros.views[index];
-                let range = v.site.node.text_range();
-                let call = if let Some(from) = from {
-                    corresponding(from, &root, range)?
-                } else {
-                    at_range(&root, self.positions.model(v.site.range()))?
-                };
-                root = sema.expand_macro_call(&call)?.value;
-                from = Some(&v.expansion.root);
-            }
-            let actual = if let Some(from) = from {
-                corresponding(from, &root, node.syntax().text_range())?
-            } else {
-                at_range(&root, self.positions.model(node.syntax().text_range()))?
-            };
+            let (file, range) = view.checked_sub(1).map_or_else(
+                || (self.file, self.positions.model(node.syntax().text_range())),
+                |i| (macros.views[i].id.into(), node.syntax().text_range()),
+            );
+            let actual = at_range(&sema.parse_or_expand(file), range)?;
             query(&sema, actual)
         })
     }
