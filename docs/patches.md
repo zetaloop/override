@@ -62,17 +62,20 @@ Existing code continues to import `either::Either`, and discarding an `Either` v
 
 ## Editing across files
 
-Paths passed to `edit` and `read` are relative to the prepared directory. Cargo targets supply their module and dependency context for semantic analysis. Additional declarations can describe code supplied by a build script, for example:
+Paths passed to `edit` and `read` are relative to the prepared directory. Each file is analyzed within its Cargo target, which supplies its module path and dependencies. To analyze files in another target such as a build script, call `sources.target(upstream.build_script()?)?` first.
+
+Code that only appears during a build, such as a file the build script writes to `OUT_DIR`, can be attached to its module:
 
 ```rust
+let generated = Source::parse("pub struct Id(pub u32);", upstream.edition()?)?;
 sources.edit("src/worker.rs", |source| {
-    source.add_dependency("wire", "pub mod schema { pub struct Id(pub u32); }")?;
+    source.add_source("schema", &generated);
     source.select(item("Worker::run").if_expr())?
-        .control_flow().extract("fn check(id: wire::schema::Id)", &["id"])
+        .control_flow().extract("fn check(id: crate::schema::Id)", &["id"])
 })?;
 ```
 
-`edit` writes the file when the closure succeeds, and `sources.path("config.txt")?` returns the path to any other file in the prepared copy. To scope the Rust edition and macro resolution to a specific Cargo target such as a build script, call `sources.target(upstream.build_script()?)?` before editing. See [Editing Rust](editing.md) for the editing API.
+`edit` writes the file when the closure succeeds, and `sources.path("config.txt")?` returns the path to any other file in the prepared copy. See [Editing Rust](editing.md) for the editing API.
 
 ## Publishing related crates
 

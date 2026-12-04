@@ -76,18 +76,18 @@ source
 
 This rewrites `calculate(x)` inside `assert_eq!(calculate(x), expected())`.
 
-## Associating declarations
+## Supplying declarations
 
-Parameter and field names are resolved through visible declarations, module paths, imports, type aliases, enclosing `impl` blocks and local bindings.
-
-When source spans multiple files, set the current module path and attach sibling files for lookup:
+Names, types, methods and macros resolve as the compiler sees them, with the standard library built in. [Prepared sources](patches.md#editing-across-files) take their modules and dependencies from Cargo, while a standalone `Source` sees only its own text. Set its module path, attach sibling files, and register external crates by alias as a parsed `Source` or as source text in the caller's edition:
 
 ```rust
 source.set_module("runtime::worker")?;
 source.add_source("runtime::shared", &shared);
+source.add_dependency("wire", "pub struct Id(pub u32);")?;
+source.add_dependency("telemetry", &library)?;
 ```
 
-`add_source` supplies declarations for resolution without modifying the attached `Source`.
+Attached sources are only read for resolution and stay unchanged.
 
 ### Named call arguments
 
@@ -129,20 +129,29 @@ let point = api.declaration(item("draw").parameter("x"))?;
 caller.select(call("draw").argument(&point))?.set_value("origin")?;
 ```
 
-### Interface and layout descriptions
+### Tuple field names
 
-`describe` supplies external type aliases or declarations for resolution:
-
-```rust
-source.describe("type Outcome<T> = std::result::Result<T, Error>;")?;
-```
-
-It also accepts tuple-struct patterns to assign field names by position:
+`field("right")` finds a tuple field through a getter that returns it, such as `fn right(&self) -> u16 { self.1 }`, or through a layout description:
 
 ```rust
 source.describe("Pair(left, right)")?;
 source.select(item("Pair").field("right"))?.set_type("u16")?;
 ```
+
+`describe` also adds declarations to the current module, such as `type Outcome<T> = std::result::Result<T, Error>;`.
+
+### Method calls
+
+A method call resolves through the type of its receiver. When that type comes from code that is not available, bind the call to the method it uses:
+
+```rust
+source.bind_method(
+    item("run").if_expr().call("score"),
+    "<api::Buf as api::Score>::score",
+)?;
+```
+
+Redirection and extraction then treat the call as that method, including the trait import it needs.
 
 ## Editing declarations and values
 
@@ -282,16 +291,7 @@ source
 
 `extract` places the new helper next to the enclosing function, inside the same `impl` or `trait` when applicable, and replaces the selection with a call passing `arguments` (omitting `self`, which comes from the receiver). An `async` helper signature generates an `.await` call.
 
-Local `use` imports needed by the extracted code are brought into the helper automatically. When a trait method call's receiver type is not declared in `source`, bind the method before extracting so the required trait import is known:
-
-```rust
-source.bind_method(
-    item("run").if_expr().call("score"),
-    "<api::Buf as api::Score>::score",
-)?;
-source.select(item("run").if_expr())?
-    .extract("fn base(active: bool) -> u8", &["active"])?;
-```
+Imports needed by the extracted code are brought into the helper automatically.
 
 ### Carrying control flow
 
@@ -310,13 +310,9 @@ source
 
 `control_flow()` carries `return`, `break` and `continue` jumps that leave the selection through `core::ops::ControlFlow` (generating an exit enum such as `ParseItemExit` when multiple exit kinds are present) and replays them at the call site. `propagate()` wraps the helper's result in the enclosing `Result`, `Option` or `ControlFlow` container and appends `?` to the call; combining both produces a return type such as `Result<ControlFlow<Exit, Output>, Error>`.
 
-A macro's `return Err(e)` can use the helper's error channel when `?` on the generated call returns the same error from the enclosing function.
+Jumps written inside macro definitions are carried as well when the generated call can replay them, such as a macro's `return Err(e)` or `return None` under `propagate()`.
 
 The helper signature describes the normal return. If an exit can borrow either of two inputs, their parameters can share a lifetime, or the signature can name a result lifetime with bounds such as `where 'a: 'r, 'b: 'r`.
-
-Standard library macros are built in, [prepared sources](patches.md#editing-across-files) resolve macros across Cargo dependencies, and standalone `Source` instances can register macro crates with `source.add_dependency("telemetry", library)?`.
-
-`add_dependency` also accepts Rust source text in the caller's edition, for example `source.add_dependency("wire", "pub struct Id(pub u32);")?`. Pass a parsed `Source` for another edition.
 
 ### Returning local bindings
 
