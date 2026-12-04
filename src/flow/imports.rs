@@ -88,7 +88,7 @@ impl Imports {
         }
         Ok(())
     }
-    fn resolved(
+    pub(crate) fn resolved(
         &mut self,
         scope: &crate::expand::Scope,
         name: &str,

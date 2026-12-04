@@ -1271,12 +1271,22 @@ impl Scope {
         head: &str,
         ns: Namespace,
     ) -> Option<(Reference, bool)> {
-        let db: &Db = &self.db;
         let at = self.positions.model(at);
         self.observe(at, head, false);
         let name = Name::new_root(crate::resolve::ident(head));
-        let owner = self.owner?;
         let (scope, hygiene) = self.context(at, &name)?;
+        self.reference_in(self.owner?.into(), scope, hygiene, &name, ns)
+    }
+
+    fn reference_in(
+        &self,
+        owner: hir_def::ExpressionStoreOwnerId,
+        scope: Option<ScopeId>,
+        hygiene: HygieneId,
+        name: &Name,
+        ns: Namespace,
+    ) -> Option<(Reference, bool)> {
+        let db: &Db = &self.db;
         let resolver = resolver_for_scope(db, owner, scope);
         use crate::flow::Reference;
         use hir_def::{HasModule, resolver::HasResolver};
@@ -1300,7 +1310,7 @@ impl Scope {
                 let import = scopes.scope_chain(scope).find_map(|s| {
                     let block = scopes.block(s)?;
                     let map = block_def_map(db, block);
-                    let i = map[map.root_module_id()].scope.get(&name).values?;
+                    let i = map[map.root_module_id()].scope.get(name).values?;
                     (i.def == def).then_some(i.import).flatten()
                 });
                 (def, import)
@@ -1324,7 +1334,7 @@ impl Scope {
                 (m.def.into(), m.import.and_then(|i| i.import_or_glob()))
             }
         };
-        let r = owner.resolver(db);
+        let r = self.owner?.resolver(db);
         let at_destination = match ns {
             Namespace::Macro => r
                 .resolve_path_as_macro(db, path.mod_path()?, None)

@@ -1,7 +1,9 @@
 use super::*;
 use crate::expand::{Position, View};
-use hir_expand::{HirFileId, MacroCallId, MacroDefKind, builtin::BuiltinFnLikeExpander, tt};
-use ra_ap_syntax::ast::AstToken;
+use hir_def::expr_store::ExpressionStore;
+use hir_expand::{
+    HirFileId, MacroCallId, MacroDefKind, builtin::BuiltinFnLikeExpander, name::AsName, tt,
+};
 use std::rc::Rc;
 
 impl CallGraph {
@@ -224,30 +226,45 @@ impl CallGraph {
         }
         hir::attach_db(db, || {
             let sema = hir::Semantics::new(db);
-            let root = sema.parse_or_expand(view.id.into());
-            let Some(expr) = root.descendants().find_map(ast::FormatArgsExpr::cast) else {
+            let Some(expr) = view.root.descendants().find_map(ast::FormatArgsExpr::cast) else {
                 return Ok(());
             };
-            let Some(ast::Expr::Literal(lit)) = expr.template() else {
+            let file = view.id.into();
+            let Some(owner) = sema
+                .store_owner_for(InFile::new(file, expr.syntax()))
+                .and_then(|owner| owner.try_into().ok())
+            else {
                 return Ok(());
             };
-            let ast::LiteralKind::String(literal) = lit.kind() else {
+            let (_, map) = ExpressionStore::with_source_map(db, owner);
+            let Some((hygiene, names)) = map.implicit_format_args(InFile::new(file, &expr)) else {
                 return Ok(());
             };
-            let ignored = expr
+            let mut seen = expr
                 .args()
                 .filter_map(|a| a.name())
-                .map(|n| crate::resolve::ident(n.text()).to_string())
+                .map(|n| n.as_name())
                 .collect::<std::collections::HashSet<_>>();
-            let range = view
-                .range(literal.syntax().text_range())
-                .filter(|p| p.file == self.caller_path())
-                .map_or_else(|| outer.range(), |p| p.range);
-            for (r, _) in sema.as_format_args_parts(&literal).into_iter().flatten() {
-                let r = r - literal.syntax().text_range().start();
-                let name = &literal.syntax().text()[std::ops::Range::<usize>::from(r)];
-                if !ignored.contains(name) && !name.starts_with(|c: char| c.is_ascii_digit()) {
-                    imports.query(&self.scope, range, name, Namespace::Value)?;
+            let scope = map
+                .node_expr(InFile::new(file, &expr.into()))
+                .and_then(|id| ExprScopes::of(db, owner).scope_for(id.as_expr()?));
+            for (_, name) in names.iter().filter(|(_, name)| seen.insert(name.clone())) {
+                self.scope.observe(
+                    self.scope.positions.model(outer.range()),
+                    name.as_str(),
+                    false,
+                );
+                if let Some((found, visible)) =
+                    self.scope
+                        .reference_in(owner, scope, hygiene, name, Namespace::Value)
+                {
+                    imports.resolved(
+                        &self.scope,
+                        name.as_str(),
+                        Namespace::Value,
+                        found,
+                        visible,
+                    )?;
                 }
             }
             Ok(())
