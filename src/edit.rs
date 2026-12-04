@@ -489,16 +489,20 @@ impl Selected<'_> {
             if let Some(old) = node.children().find_map(ast::RetType::cast) {
                 editor.replace(old.syntax(), new.syntax());
             } else {
-                let params = node.children().find_map(ast::ParamList::cast).ok_or("selected object has no return type position")?;
+                let params = node
+                    .children()
+                    .find_map(ast::ParamList::cast)
+                    .ok_or("selected object has no return type position")?;
                 editor.insert_all(
                     Position::after(params.syntax()),
                     vec![whitespace(" "), new.syntax().clone().into()],
                 );
             }
-            if let Some(body) = ast::ClosureExpr::cast(node.clone()).and_then(|c|c.body())
-                && !matches!(&body,ast::Expr::BlockExpr(b) if b.modifier().is_none() && b.label().is_none()) {
-                let block = make::block_expr(std::iter::empty(),Some(body.clone()));
-                editor.replace(body.syntax(),block.syntax());
+            if let Some(body) = ast::ClosureExpr::cast(node.clone()).and_then(|c| c.body())
+                && !matches!(&body, ast::Expr::BlockExpr(b) if b.modifier().is_none() && b.label().is_none())
+            {
+                let block = make::block_expr(std::iter::empty(), Some(body.clone()));
+                editor.replace(body.syntax(), block.syntax());
             }
             Ok(())
         })

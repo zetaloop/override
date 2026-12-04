@@ -152,11 +152,17 @@ fn interface(root: SyntaxNode) -> String {
             } else if n.kind() == SyntaxKind::DOC_COMMENT
                 || ast::Attr::cast(n.clone()).is_some_and(|attr| {
                     attr.simple_name().as_deref() == Some("doc")
-                        || matches!(attr.meta(), Some(ast::Meta::CfgAttrMeta(m)) if m.cfg_predicate().is_some_and(requires_test))
+                        || matches!(
+                            attr.meta(),
+                            Some(ast::Meta::CfgAttrMeta(m)) if m.cfg_predicate().is_some_and(requires_test)
+                        )
                 })
                 || (ast::Item::can_cast(n.kind()) || SourceFile::can_cast(n.kind()))
                     && n.children().filter_map(ast::Attr::cast).any(|a| {
-                        matches!(a.meta(), Some(ast::Meta::CfgMeta(m)) if m.cfg_predicate().is_some_and(requires_test))
+                        matches!(
+                            a.meta(),
+                            Some(ast::Meta::CfgMeta(m)) if m.cfg_predicate().is_some_and(requires_test)
+                        )
                     })
             {
                 walk.skip_subtree();

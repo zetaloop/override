@@ -317,7 +317,10 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
                     false
                 };
                 if !valid {
-                    return Err(format!("`{call}` cannot call `{replacement}` by method name; use forward for a qualified function").into());
+                    return Err(format!(
+                        "`{call}` cannot call `{replacement}` by method name; use forward for a qualified function"
+                    )
+                    .into());
                 }
             }
             result.push(Hit::path(location.at(name.syntax().clone())));

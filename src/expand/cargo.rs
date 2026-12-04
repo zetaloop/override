@@ -271,7 +271,9 @@ impl Input {
                         continue;
                     }
                 }
-                let p=p.ok_or_else(||format!("source of `{extern_name}` required by `{unit}` is absent from the supplied Cargo graph"))?;
+                let p = p.ok_or_else(|| {
+                    format!("source of `{extern_name}` required by `{unit}` is absent from the supplied Cargo graph")
+                })?;
                 let t = p.library()?.clone();
                 let edge = extern_name;
                 let dep_host = host || t.is_proc_macro();
