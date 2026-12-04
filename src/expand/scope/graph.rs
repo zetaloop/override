@@ -17,6 +17,13 @@ pub(crate) struct File {
 
 type RootKey = (String, VfsPath, base_db::TargetKind, ra_ap_syntax::Edition);
 
+#[derive(Default)]
+struct Root {
+    key: Option<RootKey>,
+    members: Vec<FileId>,
+    library: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Session {
     model: Model,
@@ -43,11 +50,61 @@ impl std::fmt::Debug for Model {
 struct SessionState {
     db: Option<Db>,
     busy: bool,
-    cwd: Option<Arc<base_db::AbsPathBuf>>,
     ws: Option<Arc<CrateWorkspaceData>>,
     next_file: u32,
+    unused: Vec<FileId>,
     files: std::collections::HashMap<(SourceRootId, VfsPath), (FileId, Arc<str>)>,
-    roots: Vec<(RootKey, Vec<FileId>)>,
+    roots: Vec<Root>,
+}
+
+impl SessionState {
+    fn root(&mut self, key: RootKey, library: bool) -> usize {
+        if let Some(i) = self.roots.iter().position(|r| r.key.as_ref() == Some(&key)) {
+            return i;
+        }
+        let root = Root {
+            key: Some(key),
+            members: Vec::new(),
+            library,
+        };
+        if let Some((i, vacant)) = self
+            .roots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, r)| r.key.is_none())
+        {
+            *vacant = root;
+            i
+        } else {
+            self.roots.push(root);
+            self.roots.len() - 1
+        }
+    }
+
+    fn retire_files(&mut self, db: &mut Db, present: impl Fn(FileId) -> bool) -> bool {
+        self.files.retain(|(root, _), (id, _)| {
+            if self.roots[root.0 as usize].library || present(*id) {
+                return true;
+            }
+            db.set_file_text_with_durability(*id, "", Durability::LOW);
+            self.unused.push(*id);
+            false
+        });
+        let mut changed = false;
+        for (i, root) in self.roots.iter_mut().enumerate() {
+            if root.key.is_some() && !root.library && !root.members.iter().copied().any(&present) {
+                *root = Root::default();
+                let empty = SourceRoot::new_local(FileSet::default());
+                db.set_source_root_with_durability(
+                    SourceRootId(i as u32),
+                    Arc::new(empty),
+                    Durability::LOW,
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 pub(super) struct Lease {
@@ -85,6 +142,15 @@ impl Drop for Lease {
 }
 
 impl Model {
+    fn acquire(&self) -> Option<Self> {
+        let mut state = self.0.lock().unwrap();
+        if state.busy {
+            return None;
+        }
+        state.busy = true;
+        Some(self.clone())
+    }
+
     fn init_db() -> Db {
         let mut db = Db::default();
         base_db::set_all_crates_with_durability(&mut db, [], Durability::HIGH);
@@ -915,17 +981,17 @@ impl CallGraph {
                     .map(|(j, &(n, _, _))| (n.into(), base + j)),
             );
         }
-        let shared = {
-            let mut state = source.session.model.0.lock().unwrap();
-            if state.busy {
-                None
-            } else {
-                state.busy = true;
-                Some(source.session.model.clone())
-            }
-        };
+        let cwd = Arc::new(base_db::AbsPathBuf::assert_utf8(
+            std::env::current_dir().ok()?,
+        ));
+        static HOT: std::sync::OnceLock<Model> = std::sync::OnceLock::new();
+        let hot = (library == Sysroot::Full)
+            .then(|| HOT.get_or_init(Model::default))
+            .and_then(Model::acquire);
+        let pooled = hot.is_some();
+        let shared = hot.or_else(|| source.session.model.acquire());
         let active = shared.clone().unwrap_or_default();
-        let (mut db, ws, cwd) = {
+        let (mut db, ws) = {
             let mut state = active.0.lock().unwrap();
             let raw_db = state.db.take().unwrap_or_else(Model::init_db);
             if state.ws.is_none() {
@@ -934,22 +1000,12 @@ impl CallGraph {
                     toolchain: None,
                 }));
             }
-            if state.cwd.is_none() {
-                let Ok(dir) = std::env::current_dir() else {
-                    state.db = Some(raw_db);
-                    state.busy = false;
-                    return None;
-                };
-                state.cwd = Some(Arc::new(base_db::AbsPathBuf::assert_utf8(dir)));
-            }
-
             (
                 Lease {
                     session: shared,
                     db: Some(raw_db),
                 },
                 state.ws.as_ref().unwrap().clone(),
-                state.cwd.as_ref().unwrap().clone(),
             )
         };
         let mut graph = CrateGraphBuilder::default();
@@ -972,14 +1028,7 @@ impl CallGraph {
                     Durability::LOW
                 };
                 let root_key = (unit.world.clone(), unit.root.clone(), unit.kind, edition);
-                let root_idx =
-                    if let Some(pos) = state.roots.iter().position(|(k, _)| k == &root_key) {
-                        pos
-                    } else {
-                        let pos = state.roots.len();
-                        state.roots.push((root_key, Vec::new()));
-                        pos
-                    };
+                let root_idx = state.root(root_key, sysroot);
                 let root_id = SourceRootId(root_idx as u32);
                 let mut unit_fids = Vec::new();
                 let mut files = FileSet::default();
@@ -990,7 +1039,8 @@ impl CallGraph {
                         .map(|(id, _)| *id)
                 });
                 let registered = root.is_some()
-                    && library.is_some_and(|files| state.roots[root_idx].1.len() >= files.len());
+                    && library
+                        .is_some_and(|files| state.roots[root_idx].members.len() >= files.len());
                 let mut loaded = std::collections::HashSet::new();
                 let mut dirty_texts = Vec::new();
                 let mut register = |p: &VfsPath, text: &str, input: Option<&File>| {
@@ -1006,8 +1056,11 @@ impl CallGraph {
                         }
                         fid
                     } else {
-                        let fid = FileId::from_raw(state.next_file);
-                        state.next_file += 1;
+                        let fid = state.unused.pop().unwrap_or_else(|| {
+                            let id = FileId::from_raw(state.next_file);
+                            state.next_file += 1;
+                            id
+                        });
                         let text = Arc::<str>::from(text);
                         state.files.insert(key, (fid, text.clone()));
                         db.set_file_source_root_with_durability(fid, root_id, durability);
@@ -1045,8 +1098,8 @@ impl CallGraph {
                         register(&VfsPath::new_virtual_path(format!("/{path}")), text, None);
                     }
                 }
-                if !registered && state.roots[root_idx].1 != unit_fids {
-                    state.roots[root_idx].1 = unit_fids.clone();
+                if !registered && state.roots[root_idx].members != unit_fids {
+                    state.roots[root_idx].members = unit_fids;
                     let sr = if sysroot {
                         SourceRoot::new_library(files)
                     } else {
@@ -1090,21 +1143,22 @@ impl CallGraph {
                     ws.clone(),
                 ));
             }
-            if !missing_root && roots_dirty {
+            if pooled {
+                roots_dirty |= state.retire_files(&mut db, |id| originals.contains_key(&id));
+            }
+            if roots_dirty {
                 let local_ids: Vec<_> = state
                     .roots
                     .iter()
                     .enumerate()
-                    .filter(|(_, ((w, _, _, _), _))| {
-                        !matches!(w.as_str(), "core" | "alloc" | "std")
-                    })
+                    .filter(|(_, r)| r.key.is_some() && !r.library)
                     .map(|(idx, _)| SourceRootId(idx as u32))
                     .collect();
                 let lib_ids: Vec<_> = state
                     .roots
                     .iter()
                     .enumerate()
-                    .filter(|(_, ((w, _, _, _), _))| matches!(w.as_str(), "core" | "alloc" | "std"))
+                    .filter(|(_, r)| r.library)
                     .map(|(idx, _)| SourceRootId(idx as u32))
                     .collect();
                 base_db::LocalRoots::get(&*db)
