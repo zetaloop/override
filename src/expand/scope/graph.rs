@@ -147,7 +147,7 @@ impl Model {
 
 #[derive(Clone)]
 pub(crate) struct Unit {
-    pub files: Vec<File>,
+    pub files: std::rc::Rc<[File]>,
     pub root: VfsPath,
     pub edition: ra_ap_syntax::Edition,
     pub world: String,
@@ -897,7 +897,7 @@ impl CallGraph {
         };
         for (i, &(name, edition, _)) in libraries.iter().enumerate() {
             units.push(Unit {
-                files: Vec::new(),
+                files: Default::default(),
                 kind: TargetKind::Lib {
                     is_proc_macro: false,
                 },
@@ -1005,7 +1005,7 @@ impl CallGraph {
                     root = Some(id);
                 }
             };
-            for file in &unit.files {
+            for file in unit.files.iter() {
                 let text = file
                     .text
                     .clone()
@@ -1244,7 +1244,7 @@ struct Entry {
 impl Inventory {
     fn new(unit: &Unit) -> Self {
         let mut modules = std::collections::HashSet::from([String::new()]);
-        for file in &unit.files {
+        for file in unit.files.iter() {
             let mut cur = file.module.as_str();
             while !cur.is_empty() {
                 modules.insert(cur.to_owned());
@@ -1260,7 +1260,7 @@ impl Inventory {
             roots: Vec::new(),
         };
         if !matches!(unit.world.as_str(), "core" | "alloc" | "std") {
-            for file in &unit.files {
+            for file in unit.files.iter() {
                 inventory.collect(&file.module, &file.conditions, file.syntax.clone());
             }
         }

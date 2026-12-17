@@ -72,7 +72,7 @@ fn memory(id: usize, src: &Source) -> Unit {
         positions: Default::default(),
     });
     Unit {
-        files,
+        files: files.into(),
         root,
         kind: TargetKind::Lib {
             is_proc_macro: false,
@@ -176,7 +176,6 @@ impl Unit {
         }
         slots.sort_by_key(|(i, n)| (*i, std::cmp::Reverse(n.text_range().end())));
         for (i, slot) in slots {
-            let file = &mut self.files[i];
             if slot == *items || slot.text() == items.text() {
                 continue;
             }
@@ -207,6 +206,7 @@ impl Unit {
                         .map_or_else(|| slot.text_range().end(), |t| t.text_range().start()),
                 )
             };
+            let file = &mut Rc::make_mut(&mut self.files)[i];
             let mut text = file.syntax.to_string();
             text.replace_range(std::ops::Range::<usize>::from(range), &extra);
             file.positions.0.push(TextRange::at(

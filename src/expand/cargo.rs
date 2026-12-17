@@ -19,6 +19,13 @@ use crate::sources::Input;
 
 pub(crate) type Parsed = RefCell<HashMap<(PathBuf, Edition), (Rc<str>, SyntaxNode)>>;
 
+#[derive(Debug, Default)]
+struct Snapshot {
+    paths: BTreeMap<PathBuf, PathBuf>,
+    texts: HashMap<PathBuf, Rc<str>>,
+    libraries: HashMap<(PathBuf, Edition), Rc<[File]>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Site {
     pub target: Target,
@@ -27,6 +34,7 @@ pub(crate) struct Site {
     pub conditions: Predicate,
     file: VfsPath,
     pub(crate) files: Rc<[File]>,
+    snapshot: Rc<RefCell<Snapshot>>,
 }
 
 impl PartialEq for Site {
@@ -58,6 +66,7 @@ impl fmt::Display for Site {
 impl Input {
     pub fn sites(&self, source: &Source) -> Result<Vec<Rc<Site>>> {
         let mut sites = Vec::new();
+        let snapshot = Rc::new(RefCell::new(Snapshot::default()));
         let edited = fs::canonicalize(self.directory.join(&self.file))?;
         for target in self
             .target
@@ -72,14 +81,14 @@ impl Input {
                 continue;
             }
             let edition = crate::package::edition(target.edition)?;
-            let files: Rc<[File]> = Modules::load(
+            let files = Modules::load(
                 &self.directory,
                 root,
                 edition,
                 Some((&edited, source)),
                 &self.parsed,
-            )?
-            .into();
+                &mut snapshot.borrow_mut(),
+            )?;
             let mut routes = BTreeMap::<_, Vec<Predicate>>::new();
             for file in files.iter().filter(|f| f.syntax == source.root) {
                 if source.module.is_empty() || source.module == file.module {
@@ -97,6 +106,7 @@ impl Input {
                     module,
                     conditions: Predicate::Any(routes),
                     files: files.clone(),
+                    snapshot: snapshot.clone(),
                 })
             }));
         }
@@ -140,14 +150,26 @@ impl Input {
             if !existing {
                 let edition = crate::package::edition(target.edition)?;
                 let files = if id == 0 {
-                    let mut files = site.files.to_vec();
-                    for file in files.iter_mut().filter(|f| f.path == site.file) {
-                        file.syntax = src.root.clone();
-                        file.text = None;
+                    let mut files = site.files.clone();
+                    for (i, original) in site.files.iter().enumerate() {
+                        if original.path == site.file && original.syntax != src.root {
+                            let file = &mut Rc::make_mut(&mut files)[i];
+                            file.syntax = src.root.clone();
+                            file.text = None;
+                        }
                     }
                     files
                 } else {
-                    Modules::load(&dir, root, edition, None, &self.parsed)?
+                    let mut snapshot = site.snapshot.borrow_mut();
+                    let key = (dir.join(root), edition);
+                    if let Some(files) = snapshot.libraries.get(&key) {
+                        files.clone()
+                    } else {
+                        let files =
+                            Modules::load(&dir, root, edition, None, &self.parsed, &mut snapshot)?;
+                        snapshot.libraries.insert(key, files.clone());
+                        files
+                    }
                 };
                 let kind = if target.is_custom_build() {
                     base_db::TargetKind::BuildScript
@@ -325,7 +347,7 @@ struct Modules<'a> {
     edition: Edition,
     files: Vec<File>,
     stack: Vec<PathBuf>,
-    canonical: BTreeMap<PathBuf, PathBuf>,
+    snapshot: &'a mut Snapshot,
 }
 
 impl<'a> Modules<'a> {
@@ -335,7 +357,8 @@ impl<'a> Modules<'a> {
         edition: Edition,
         edited: Option<(&'a Path, &'a Source)>,
         parsed: &'a Parsed,
-    ) -> Result<Vec<File>> {
+        snapshot: &'a mut Snapshot,
+    ) -> Result<Rc<[File]>> {
         let mut modules = Self {
             directory,
             edition,
@@ -343,10 +366,10 @@ impl<'a> Modules<'a> {
             parsed,
             files: Vec::new(),
             stack: Vec::new(),
-            canonical: BTreeMap::new(),
+            snapshot,
         };
         modules.read(root, root.parent().unwrap(), "", &[])?;
-        Ok(modules.files)
+        Ok(modules.files.into())
     }
     fn read(
         &mut self,
@@ -356,11 +379,11 @@ impl<'a> Modules<'a> {
         conditions: &[Predicate],
     ) -> Result<()> {
         let path = self.directory.join(file);
-        let abs = match self.canonical.get(&path) {
+        let abs = match self.snapshot.paths.get(&path) {
             Some(p) => p.clone(),
             None => {
                 let abs = fs::canonicalize(&path)?;
-                self.canonical.insert(path.clone(), abs.clone());
+                self.snapshot.paths.insert(path.clone(), abs.clone());
                 abs
             }
         };
@@ -370,15 +393,19 @@ impl<'a> Modules<'a> {
         let (text, root) = match self.edited {
             Some((current, s)) if current == abs => (None, s.root.clone()),
             _ => {
-                let raw = fs::read_to_string(&path)?;
+                let raw = match self.snapshot.texts.entry(abs.clone()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(fs::read_to_string(&path)?.into())
+                    }
+                };
                 let mut parsed = self.parsed.borrow_mut();
                 let key = (abs.clone(), self.edition);
                 let (text, node) = match parsed.get(&key) {
-                    Some((text, node)) if text.as_ref() == raw => (text.clone(), node.clone()),
+                    Some((text, node)) if text == raw => (text.clone(), node.clone()),
                     _ => {
-                        let node =
-                            ra_ap_syntax::SourceFile::parse(&raw, self.edition).syntax_node();
-                        let text: Rc<str> = raw.into();
+                        let node = ra_ap_syntax::SourceFile::parse(raw, self.edition).syntax_node();
+                        let text = raw.clone();
                         parsed.insert(key, (text.clone(), node.clone()));
                         (text, node)
                     }

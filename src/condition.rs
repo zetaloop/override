@@ -221,7 +221,7 @@ pub(crate) struct Case {
     attributes: RefCell<HashMap<(String, SyntaxNode), Vec<ast::Meta>>>,
     pub configuration: Configuration,
     pub next: RefCell<Option<Key>>,
-    pub requested: Rc<RefCell<std::collections::BTreeSet<Key>>>,
+    pub requested: RefCell<std::collections::BTreeSet<Key>>,
     pub sysroot: std::cell::Cell<Sysroot>,
     pub fixed: RefCell<Facts>,
     pub impossible: std::cell::Cell<bool>,
@@ -408,15 +408,16 @@ impl Case {
                 }));
                 continue;
             }
+            let branch = |configuration| Self {
+                configuration,
+                requested: case.requested.clone(),
+                sysroot: case.sysroot.clone(),
+                ..Self::default()
+            };
             if (edges != case.requested.borrow().len() || sysroot != case.sysroot.get())
                 && case.next.borrow().is_none()
             {
-                pending.push(Self {
-                    configuration: case.configuration.clone(),
-                    requested: case.requested.clone(),
-                    sysroot: case.sysroot.clone(),
-                    ..Self::default()
-                });
+                pending.push(branch(case.configuration.clone()));
                 continue;
             }
             if case.impossible.get() {
@@ -426,10 +427,7 @@ impl Case {
                 for v in [true, false] {
                     let mut configuration = case.configuration.clone();
                     configuration.facts.insert(key.clone(), v);
-                    pending.push(Self {
-                        configuration,
-                        ..Self::default()
-                    });
+                    pending.push(branch(configuration));
                 }
             } else if let Some(result) = result {
                 results.push((
