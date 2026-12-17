@@ -266,12 +266,7 @@ impl Selector {
                     }
                     Step::Find(matcher) => {
                         let matcher = matcher.prepare(source.edition)?;
-                        next.extend(
-                            scope
-                                .descendants()
-                                .into_iter()
-                                .filter(|n| matcher.matches(n)),
-                        );
+                        next.extend(scope.matching(source, |s, n| matcher.matches(s, n)));
                     }
                     Step::Part(part) => match &scope.region {
                         Some(range) => {
@@ -351,12 +346,10 @@ impl Selector {
                             return Err("a reference query requires a named path or field".into());
                         }
                         let expected = fragment::spelling(expected.syntax());
-                        if scope.descendants().iter().any(|location| {
-                            matches!(
-                                location.node.kind(),
-                                SyntaxKind::PATH_EXPR | SyntaxKind::FIELD_EXPR
-                            ) && fragment::spelling(&location.node) == expected
-                                && location.available(&location.node)
+                        if scope.any(source, &mut |s, node| {
+                            matches!(node.kind(), SyntaxKind::PATH_EXPR | SyntaxKind::FIELD_EXPR)
+                                && fragment::spelling(node) == expected
+                                && s.available(node)
                         }) {
                             next.push(scope.clone());
                         }
@@ -525,8 +518,7 @@ impl Matcher {
         Ok(matcher)
     }
 
-    fn matches(&self, location: &Location) -> bool {
-        let node = &location.node;
+    fn matches(&self, scope: &Location, node: &SyntaxNode) -> bool {
         match self {
             Self::Kind(kind) => node.kind() == *kind,
             Self::Item(expected) => {
@@ -534,7 +526,7 @@ impl Matcher {
                     && node
                         .children()
                         .any(|child| ast::Name::can_cast(child.kind()))
-                    && resolve::matches_name(&resolve::qualified(location), expected)
+                    && resolve::matches_name(&resolve::qualified(&scope.at(node.clone())), expected)
             }
             Self::Implementation(expected) => ast::Impl::cast(node.clone())
                 .and_then(|implementation| implementation.self_ty())

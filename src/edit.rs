@@ -1296,13 +1296,8 @@ impl Selected<'_> {
             });
             Ok((generated, declaration, local_call))
         })?;
-        let root = source.roots().next().unwrap();
-        let location = root
-            .descendants()
-            .into_iter()
-            .find(|location| {
-                ast::Fn::can_cast(location.node.kind()) && location.range().start() == anchor
-            })
+        let location = source
+            .find_at(anchor, |node| ast::Fn::can_cast(node.kind()))
             .ok_or("enclosing function is missing after extraction")?;
         let owner = location
             .ancestors()
@@ -1342,10 +1337,7 @@ impl Selected<'_> {
         })?;
         if let Some((start, kind)) = local_call {
             let site = source
-                .roots()
-                .next()
-                .unwrap()
-                .find_at(start, &|n| n.kind() == kind)
+                .find_at(start, |n| n.kind() == kind)
                 .ok_or("generated call has no source location")?;
             check_extraction_call(
                 &source,
@@ -1355,13 +1347,9 @@ impl Selected<'_> {
         }
         if let Some(declaration) = declaration {
             let owner = owner.ok_or("extracted control-flow type has no declaration scope")?;
-            let root = source.roots().next().unwrap();
-            let location = root
-                .descendants()
-                .into_iter()
-                .find(|location| {
-                    location.node.kind() == owner.node.kind()
-                        && location.range().start() == owner.range().start()
+            let location = source
+                .find_at(owner.range().start(), |node| {
+                    node.kind() == owner.node.kind()
                 })
                 .ok_or("control-flow declaration scope is missing after extraction")?;
             let name = declaration.name().ok_or("control-flow type has no name")?;
@@ -1389,10 +1377,7 @@ impl Selected<'_> {
         }
         if let Some((start, kind, import)) = library {
             let loc = source
-                .roots()
-                .next()
-                .unwrap()
-                .find_at(start, &|n| n.kind() == kind)
+                .find_at(start, |n| n.kind() == kind)
                 .ok_or("enclosing module of the extracted function is unavailable")?;
             Selected {
                 source: &mut source,

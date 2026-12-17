@@ -249,11 +249,15 @@ fn references(source: &Source, scope: &Location, replacement: &ast::Path) -> Res
         .filter(|f| f.param_list().is_some_and(|p| p.self_param().is_some()))
         .and_then(|f| f.name());
     let graph = crate::expand::CallGraph::for_source(source, scope)?;
-    let locations = scope
-        .descendants()
-        .into_iter()
-        .filter(|l| l.available(&l.node))
-        .collect::<Vec<_>>();
+    let locations = scope.matching(source, |s, node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::USE_TREE
+                | SyntaxKind::METHOD_CALL_EXPR
+                | SyntaxKind::PATH
+                | SyntaxKind::IDENT_PAT
+        ) && s.available(node)
+    });
     if let Some(g) = &graph {
         for l in &locations {
             if ast::UseTree::cast(l.node.clone())
@@ -376,13 +380,11 @@ mod redirect;
 pub(crate) use redirect::redirect;
 
 fn current<'a>(source: &'a mut Source, reference: &Location) -> Result<Selected<'a>> {
-    let mut root = Location::root(source.root.clone(), source.edition);
-    root.module = source.module.clone();
     let segments =
         |node: &SyntaxNode| ast::Path::cast(node.clone()).map(|path| path.segments().count());
     let count = segments(&reference.node);
-    let location = root
-        .find_at(reference.range().start(), &|node| {
+    let location = source
+        .find_at(reference.range().start(), |node| {
             node.kind() == reference.node.kind() && segments(node) == count
         })
         .ok_or("symbol reference is missing during redirection")?;

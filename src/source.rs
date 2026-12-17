@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{cell::RefCell, collections::HashMap, fmt, rc::Rc};
 
 use ra_ap_syntax::{
     AstNode, Edition, SyntaxElement, SyntaxNode, SyntaxToken, TextRange, TextSize, ast,
@@ -7,17 +7,20 @@ use ra_ap_syntax::{
 
 use crate::{Boundary, Result, Selector, flow, fragment, resolve::method::Target, symbol};
 
+type MacroInputs = HashMap<(Edition, ast::TokenTree), Option<(SyntaxNode, bool)>>;
+
 #[derive(Clone)]
 pub struct Source {
-    pub(crate) dependencies: Vec<(String, std::rc::Rc<Source>)>,
+    pub(crate) dependencies: Vec<(String, Rc<Source>)>,
     #[cfg(feature = "build")]
     pub(crate) input: Option<crate::sources::Input>,
-    pub(crate) world: Option<std::rc::Rc<crate::condition::Case>>,
+    pub(crate) world: Option<Rc<crate::condition::Case>>,
     pub(crate) root: SyntaxNode,
     pub(crate) edition: Edition,
     pub(crate) module: String,
     modules: Vec<(Option<String>, SyntaxNode, Edition)>,
     methods: Vec<(SyntaxToken, Target)>,
+    inputs: Rc<RefCell<MacroInputs>>,
 }
 
 impl Source {
@@ -32,6 +35,7 @@ impl Source {
             module: String::new(),
             modules: Vec::new(),
             methods: Vec::new(),
+            inputs: Default::default(),
         })
     }
 
@@ -42,7 +46,7 @@ impl Source {
     pub(crate) fn in_case(
         &self,
         location: &Location,
-        case: &std::rc::Rc<crate::condition::Case>,
+        case: &Rc<crate::condition::Case>,
     ) -> (Self, Location) {
         let mut source = self.clone();
         let mut location = location.clone();
@@ -283,6 +287,14 @@ impl Source {
         Ok(self.locate(&selector)?.into_declaration())
     }
 
+    pub(crate) fn find_at(
+        &self,
+        start: TextSize,
+        matches: impl Fn(&SyntaxNode) -> bool,
+    ) -> Option<Location> {
+        self.roots().next()?.find_at(self, start, &matches)
+    }
+
     fn locate(&self, selector: &Selector) -> Result<Location> {
         let matches = selector.resolve(self, &[self.roots().next().unwrap()])?;
         match matches.as_slice() {
@@ -405,6 +417,7 @@ impl Selected<'_> {
             (root, methods) = self.source.finish(editor, &parent.root, offset, inserted);
         }
         self.source.root = root;
+        self.source.inputs = Default::default();
         self.source.methods = methods;
         Ok(result)
     }
@@ -413,7 +426,7 @@ impl Selected<'_> {
 #[derive(Clone, Debug)]
 pub(crate) struct Location {
     pub conditions: Vec<crate::condition::Configuration>,
-    pub world: Option<std::rc::Rc<crate::condition::Case>>,
+    pub world: Option<Rc<crate::condition::Case>>,
     pub root: SyntaxNode,
     pub node: SyntaxNode,
     pub edition: Edition,
@@ -586,30 +599,43 @@ impl Location {
         nodes
     }
 
-    pub fn descendants(&self) -> Vec<Self> {
+    pub fn matching(
+        &self,
+        source: &Source,
+        matches: impl Fn(&Self, &SyntaxNode) -> bool,
+    ) -> Vec<Self> {
         let mut nodes = Vec::new();
-        if let Some(range) = &self.region {
-            for n in range.iter().filter_map(SyntaxElement::as_node) {
-                self.at(n.clone()).visit(&mut nodes);
+        self.any(source, &mut |scope, node| {
+            if matches(scope, node) {
+                nodes.push(scope.at(node.clone()));
             }
-        } else {
-            self.visit(&mut nodes);
-        }
+            false
+        });
         nodes
     }
 
-    fn visit(&self, nodes: &mut Vec<Self>) {
-        for node in self.node.descendants() {
-            nodes.push(self.at(node.clone()));
-            if let Some(tree) = ast::MacroCall::cast(node).and_then(|call| call.token_tree())
-                && let Some(input) = self.macro_input(tree)
-            {
-                input.visit(nodes);
-            }
+    pub fn any(&self, source: &Source, test: &mut impl FnMut(&Self, &SyntaxNode) -> bool) -> bool {
+        if let Some(range) = &self.region {
+            return range
+                .iter()
+                .filter_map(SyntaxElement::as_node)
+                .any(|n| self.at(n.clone()).any(source, test));
         }
+        self.node.descendants().any(|node| {
+            test(self, &node)
+                || ast::MacroCall::cast(node)
+                    .and_then(|call| call.token_tree())
+                    .and_then(|tree| self.macro_input(source, tree))
+                    .is_some_and(|input| input.any(source, test))
+        })
     }
 
-    pub fn find_at(&self, start: TextSize, matches: &impl Fn(&SyntaxNode) -> bool) -> Option<Self> {
+    fn find_at(
+        &self,
+        source: &Source,
+        start: TextSize,
+        matches: &impl Fn(&SyntaxNode) -> bool,
+    ) -> Option<Self> {
         let byte = TextRange::at(start.checked_sub(self.offset())?, 1.into());
         let nodes = std::iter::successors(Some(self.node.clone()), |node| {
             node.child_or_token_at_range(byte)?.into_node()
@@ -621,24 +647,33 @@ impl Location {
             if let Some(tree) = ast::MacroCall::cast(node).and_then(|call| call.token_tree())
                 && tree.syntax().text_range().contains_range(byte)
             {
-                return self.macro_input(tree)?.find_at(start, matches);
+                return self
+                    .macro_input(source, tree)?
+                    .find_at(source, start, matches);
             }
         }
         None
     }
 
-    fn macro_input(&self, tree: ast::TokenTree) -> Option<Self> {
-        let text = tree.to_string();
-        let body = text.get(1..text.len().saturating_sub(1))?;
+    fn macro_input(&self, source: &Source, tree: ast::TokenTree) -> Option<Self> {
         let edition = self.edition;
-        let (root, delimited) = fragment::file(body, edition)
-            .map(|root| (root, false))
-            .or_else(|_| {
-                fragment::expression(&format!("{{{body}}}"), edition)
-                    .or_else(|_| fragment::expression(&format!("({body})"), edition))
-                    .map(|expression| (expression.syntax().clone(), true))
+        let (root, delimited) = source
+            .inputs
+            .borrow_mut()
+            .entry((edition, tree.clone()))
+            .or_insert_with(|| {
+                let text = tree.to_string();
+                let body = text.get(1..text.len().saturating_sub(1))?;
+                fragment::file(body, edition)
+                    .map(|root| (root, false))
+                    .or_else(|_| {
+                        fragment::expression(&format!("{{{body}}}"), edition)
+                            .or_else(|_| fragment::expression(&format!("({body})"), edition))
+                            .map(|expression| (expression.syntax().clone(), true))
+                    })
+                    .ok()
             })
-            .ok()?;
+            .clone()?;
         let mut input = Self::root(root, edition);
         input.krate = self.krate.clone();
         input.module = self.module.clone();
