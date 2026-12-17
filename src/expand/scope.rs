@@ -1003,7 +1003,7 @@ impl Scope {
         let original_at = at;
         let at = scope.positions.model(at);
         let helper = scope.positions.model(helper);
-        scope.observe(at, name, false);
+        scope.observe(at, Some(name));
         let db: &Db = &scope.db;
         let (_, map) = Body::with_source_map(
             db,
@@ -1272,7 +1272,7 @@ impl Scope {
         ns: Namespace,
     ) -> Option<(Reference, bool)> {
         let at = self.positions.model(at);
-        self.observe(at, head, false);
+        self.observe(at, Some(head));
         let name = Name::new_root(crate::resolve::ident(head));
         let (scope, hygiene) = self.context(at, &name)?;
         self.reference_in(self.owner?.into(), scope, hygiene, &name, ns)
@@ -1440,7 +1440,7 @@ impl Scope {
         })
     }
 
-    fn observe(&self, range: TextRange, name: &str, method: bool) {
+    fn observe(&self, range: TextRange, name: Option<&str>) {
         let Some(owner) = self.owner else {
             return;
         };
@@ -1456,13 +1456,33 @@ impl Scope {
         };
         let blocks: Vec<_> = site.ancestors().filter_map(ast::StmtList::cast).collect();
         let (_, map) = Body::with_source_map(db, owner);
+        let observe_import = |u: ast::Use| {
+            if name.is_none_or(|name| {
+                u.syntax()
+                    .descendants()
+                    .filter_map(ast::UseTree::cast)
+                    .filter(|t| t.use_tree_list().is_none())
+                    .any(|t| {
+                        t.star_token().is_some()
+                            || t.rename().map_or_else(
+                                || {
+                                    crate::resolve::import_path(&t).rsplit("::").next()
+                                        == Some(name)
+                                },
+                                |r| r.name().is_some_and(|n| n.text() == name),
+                            )
+                    })
+            }) {
+                case.active("", u.syntax());
+            }
+        };
         for block in &blocks {
-            for call in block
-                .syntax()
-                .children()
-                .filter_map(crate::symbol::statement_macro)
-            {
-                if map.expansion(InFile::new(self.file, &call)).is_none() {
+            for stmt in block.syntax().children() {
+                if let Some(u) = ast::Use::cast(stmt.clone()) {
+                    observe_import(u);
+                } else if let Some(call) = crate::symbol::statement_macro(stmt)
+                    && map.expansion(InFile::new(self.file, &call)).is_none()
+                {
                     call.syntax()
                         .ancestors()
                         .take_while(|n| n != block.syntax())
@@ -1480,33 +1500,20 @@ impl Scope {
                 continue;
             }
             for n in file.parse_or_expand(db).children() {
-                let relevant = if let Some(u) = ast::Use::cast(n.clone()) {
-                    u.syntax()
-                        .descendants()
-                        .filter_map(ast::UseTree::cast)
-                        .filter(|t| t.use_tree_list().is_none())
-                        .any(|t| {
-                            method
-                                || t.star_token().is_some()
-                                || t.rename().map_or_else(
-                                    || {
-                                        crate::resolve::import_path(&t).rsplit("::").next()
-                                            == Some(name)
-                                    },
-                                    |r| r.name().is_some_and(|n| n.text() == name),
-                                )
-                        })
-                } else if let Some(l) = ast::LetStmt::cast(n.clone()) {
-                    !method
-                        && origin.text_range().end() <= range.start()
+                if let Some(u) = ast::Use::cast(n.clone()) {
+                    observe_import(u);
+                    continue;
+                }
+                let Some(name) = name else { continue };
+                let relevant = if let Some(l) = ast::LetStmt::cast(n.clone()) {
+                    origin.text_range().end() <= range.start()
                         && l.pat().is_some_and(|p| {
                             crate::resolve::pattern_names(&p).iter().any(|n| n == name)
                         })
                 } else {
-                    !method
-                        && n.children()
-                            .find_map(ast::Name::cast)
-                            .is_some_and(|n| n.text() == name)
+                    n.children()
+                        .find_map(ast::Name::cast)
+                        .is_some_and(|n| n.text() == name)
                 };
                 if relevant {
                     case.active("", &n);

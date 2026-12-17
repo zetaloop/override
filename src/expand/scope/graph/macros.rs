@@ -251,8 +251,7 @@ impl CallGraph {
             for (_, name) in names.iter().filter(|(_, name)| seen.insert(name.clone())) {
                 self.scope.observe(
                     self.scope.positions.model(outer.range()),
-                    name.as_str(),
-                    false,
+                    Some(name.as_str()),
                 );
                 if let Some((found, visible)) =
                     self.scope

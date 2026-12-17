@@ -323,6 +323,9 @@ impl CallGraph {
         let Some(i) = self.inventory.iter().position(|u| u.owner == at.krate) else {
             return;
         };
+        // A trait can supply the method under any import name, including `_`.
+        self.scope
+            .observe(self.scope.positions.model(at.range()), None);
         for n in at.ancestors() {
             if let Some(list) = ast::StmtList::cast(n.clone()) {
                 for u in list.syntax().children().filter_map(ast::Use::cast) {
