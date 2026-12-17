@@ -30,6 +30,7 @@ serde_json = "1.0.154"
 span = { package = "ra_ap_span", version = "=0.0.369" }
 syntax-bridge = { package = "ra_ap_syntax-bridge", version = "=0.0.369" }
 tar = { version = "0.4.46", default-features = false }
+tempfile = { version = "3.27.0", default-features = false }
 toml = { version = "1.2.3", features = ["preserve_order"] }
 triomphe = "0.1.17"
 unicode-ident = "1.0.27"

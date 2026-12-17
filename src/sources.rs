@@ -14,10 +14,7 @@ use crate::{
 
 mod manifest;
 
-const OWNER: &str = "Source directory prepared by override.\n";
-const MARKER: &str = ".override-source";
-
-pub struct Sources {
+pub struct PackageDir {
     target: Option<Target>,
     parsed: std::rc::Rc<crate::expand::cargo::Parsed>,
     package: Package,
@@ -26,7 +23,40 @@ pub struct Sources {
 }
 
 impl Package {
-    pub fn prepare(&self, destination: impl AsRef<Path>) -> Result<Sources> {
+    pub fn patch(
+        &self,
+        output: impl AsRef<Path>,
+        edit: impl FnOnce(&mut PackageDir) -> Result<()>,
+    ) -> Result<()> {
+        let output = std::path::absolute(output)?;
+        let parent = output.parent().ok_or("missing output parent")?;
+        fs::create_dir_all(parent)?;
+        let stage = tempfile::tempdir_in(parent)?;
+        let mut sources = self.prepare(stage.path())?;
+        edit(&mut sources)?;
+        self.install(stage.path(), &output)
+    }
+
+    pub(crate) fn install(&self, staged: &Path, output: &Path) -> Result<()> {
+        if output.try_exists()? {
+            let destination = output.canonicalize()?;
+            if self.graph.packages.iter().any(|package| {
+                fs::canonicalize(&package.manifest_path)
+                    .is_ok_and(|manifest| manifest.starts_with(&destination))
+            }) {
+                return Err("source output contains a package input".into());
+            }
+        }
+        for name in ["Cargo.toml.orig", ".cargo_vcs_info.json"] {
+            let path = staged.join(name);
+            if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
+        }
+        crate::sync(staged, output)
+    }
+
+    pub(crate) fn prepare(&self, destination: &Path) -> Result<PackageDir> {
         let source = fs::canonicalize(self.directory())?;
         let mut files = BTreeMap::new();
         let mut archive = None;
@@ -126,33 +156,8 @@ impl Package {
             );
             manifest = manifest::prepare(self, &files)?;
         }
-        let destination = destination.as_ref();
-        if destination.try_exists()? && fs::symlink_metadata(destination)?.file_type().is_symlink()
-        {
-            return Err("source output must be a directory, not a symbolic link".into());
-        }
         fs::create_dir_all(destination)?;
         let destination = fs::canonicalize(destination)?;
-        if source.starts_with(&destination)
-            || self.graph.packages.iter().any(|package| {
-                fs::canonicalize(&package.manifest_path)
-                    .is_ok_and(|manifest| manifest.starts_with(&destination))
-            })
-        {
-            return Err("source output contains a package input".into());
-        }
-        if fs::read_dir(&destination)?.next().transpose()?.is_some() {
-            if fs::read_to_string(destination.join(MARKER)).ok().as_deref() != Some(OWNER) {
-                return Err(format!(
-                    "{} is not a prepared source directory",
-                    destination.display()
-                )
-                .into());
-            }
-            fs::remove_dir_all(&destination)?;
-            fs::create_dir(&destination)?;
-        }
-        fs::write(destination.join(MARKER), OWNER)?;
         if let Some(manifest) = manifest {
             files.remove(Path::new("Cargo.toml"));
             fs::write(destination.join("Cargo.toml"), manifest)?;
@@ -202,7 +207,7 @@ impl Package {
                 ))?;
             }
         }
-        Ok(Sources {
+        Ok(PackageDir {
             target: None,
             parsed: Default::default(),
             package: self.clone(),
@@ -212,7 +217,7 @@ impl Package {
     }
 }
 
-impl Sources {
+impl PackageDir {
     pub fn package(&self) -> &Package {
         &self.package
     }

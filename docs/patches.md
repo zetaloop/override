@@ -31,23 +31,24 @@ use r#override::{Package, Result, item};
 fn main() -> Result<()> {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/out/checked-either");
     let upstream = Package::load(env!("CARGO_MANIFEST_PATH"))?.dependency("either")?;
-    let mut sources = upstream.prepare(out)?;
-    sources.edit("src/lib.rs", |source| {
-        source.select(item("Either"))?.add_attribute("#[must_use]")
-    })?;
-    sources.manifest(|manifest| {
-        let package = manifest["package"].as_table_mut().unwrap();
-        package.insert("name".into(), "checked-either".into());
-        package.insert("version".into(), "0.1.0".into());
-        let generated = vec![".override-source", "Cargo.toml.orig", ".cargo_vcs_info.json"];
-        package.insert("exclude".into(), generated.into());
-        Ok(())
-    })?;
-    Ok(())
+    upstream.patch(out, |sources| {
+        sources.edit("src/lib.rs", |source| {
+            source.select(item("Either"))?.add_attribute("#[must_use]")
+        })?;
+        sources.manifest(|manifest| {
+            let package = manifest["package"].as_table_mut().unwrap();
+            package.insert("name".into(), "checked-either".into());
+            package.insert("version".into(), "0.1.0".into());
+            package.insert("exclude".into(), vec![".override-source"].into());
+            Ok(())
+        })
+    })
 }
 ```
 
-`prepare` populates the output directory from the registry archive, vendored file list, or Cargo package file list, recreating a clean copy on each run.
+`patch` gives the closure a `PackageDir` populated from the registry archive, vendored file list, or Cargo package file list. When the closure succeeds, the output directory mirrors the edited tree. Unchanged files keep their identity and modification time. Keep build products outside that directory.
+
+For sources prepared by another tool, `r#override::sync(staged, output)` moves changes from a disposable directory on the same filesystem. Use a separate output directory for each generated package. Start with an empty or absent directory; the `.override-source` file identifies it on subsequent runs.
 
 ## Trying the edited crate
 
@@ -102,7 +103,11 @@ use r#override::{Config, Package};
 
 let config = Config::load_with_cwd(project)?;
 let package = Package::from_metadata(metadata, &id)?.config(config);
-let sources = package.prepare(destination)?;
+package.patch(destination, |sources| {
+    sources.edit("src/lib.rs", |source| {
+        source.select(r#override::item("State"))?.set_visibility("pub")
+    })
+})?;
 ```
 
 Apply any `--config` overrides from the original Cargo invocation to `config` as well. When a dependency name resolves to different packages across target platforms, pass the matching entry from `package.data().dependencies` to `package.resolve(declaration)?`.

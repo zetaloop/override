@@ -1,6 +1,6 @@
 use std::{env, fs, path::Path};
 
-use r#override::{Manifest, Package, Result, Sources, root};
+use r#override::{Manifest, Package, PackageDir, Result, root};
 use toml::Value;
 
 mod data;
@@ -38,56 +38,58 @@ fn main() -> Result<()> {
     ];
 
     for &(name, ref upstream) in &packages {
-        let mut sources = prepare(upstream, &out.join(name), name, version)?;
-        if name == "override-lexer" {
-            embed_unicode(&mut sources, &patches)?;
-        }
-        if name == "override-hir" {
-            let out = sources.path("src/sysroot")?;
-            for &(_, _, files) in r#override::sysroot::CRATES {
-                for &(path, text) in files {
-                    let file = out.join(path);
-                    fs::create_dir_all(file.parent().ok_or("missing interface directory")?)?;
-                    fs::write(file, text)?;
+        upstream.patch(out.join(name), |sources| {
+            prepare(sources, name, version)?;
+            if name == "override-lexer" {
+                embed_unicode(sources, &patches)?;
+            }
+            if name == "override-hir" {
+                let out = sources.path("src/sysroot")?;
+                for &(_, _, files) in r#override::sysroot::CRATES {
+                    for &(path, text) in files {
+                        let file = out.join(path);
+                        fs::create_dir_all(file.parent().ok_or("missing interface directory")?)?;
+                        fs::write(file, text)?;
+                    }
                 }
+                fs::write(
+                    sources.path("COPYRIGHT-library.html")?,
+                    include_bytes!(concat!(env!("OUT_DIR"), "/COPYRIGHT-library.html")),
+                )?;
+                mount(
+                    sources,
+                    "sysroot",
+                    include_str!(concat!(env!("OUT_DIR"), "/sysroot.rs")),
+                )?;
             }
-            fs::write(
-                sources.path("COPYRIGHT-library.html")?,
-                include_bytes!(concat!(env!("OUT_DIR"), "/COPYRIGHT-library.html")),
-            )?;
-            mount(
-                &mut sources,
-                "sysroot",
-                include_str!(concat!(env!("OUT_DIR"), "/sysroot.rs")),
-            )?;
-        }
-        sources.manifest(|manifest| {
-            let dependencies = table(manifest, "dependencies")?;
-            if matches!(name, "override-lexer" | "override-syntax") {
-                dependencies.remove("unicode-ident");
-                dependencies.remove("unicode-properties");
-            }
-            for (alias, entry) in dependencies {
-                let package = entry
-                    .get("package")
-                    .and_then(Value::as_str)
-                    .unwrap_or(alias);
-                if let Some(&(replacement, _)) = packages
-                    .iter()
-                    .find(|(_, p)| p.data().name.as_str() == package)
-                {
-                    let dep = entry
-                        .as_table_mut()
-                        .ok_or_else(|| format!("invalid dependency `{alias}`"))?;
-                    dep.insert("package".into(), replacement.into());
-                    dep.insert("version".into(), format!("={version}").into());
-                    dep.insert("path".into(), format!("../{replacement}").into());
+            sources.manifest(|manifest| {
+                let dependencies = table(manifest, "dependencies")?;
+                if matches!(name, "override-lexer" | "override-syntax") {
+                    dependencies.remove("unicode-ident");
+                    dependencies.remove("unicode-properties");
                 }
-            }
-            if name == "override-syntax" {
-                table(manifest, "package")?.remove("metadata");
-            }
-            Ok(())
+                for (alias, entry) in dependencies {
+                    let package = entry
+                        .get("package")
+                        .and_then(Value::as_str)
+                        .unwrap_or(alias);
+                    if let Some(&(replacement, _)) = packages
+                        .iter()
+                        .find(|(_, p)| p.data().name.as_str() == package)
+                    {
+                        let dep = entry
+                            .as_table_mut()
+                            .ok_or_else(|| format!("invalid dependency `{alias}`"))?;
+                        dep.insert("package".into(), replacement.into());
+                        dep.insert("version".into(), format!("={version}").into());
+                        dep.insert("path".into(), format!("../{replacement}").into());
+                    }
+                }
+                if name == "override-syntax" {
+                    table(manifest, "package")?.remove("metadata");
+                }
+                Ok(())
+            })
         })?;
     }
 
@@ -101,7 +103,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn mount(sources: &mut Sources, name: &str, text: &str) -> Result<()> {
+fn mount(sources: &mut PackageDir, name: &str, text: &str) -> Result<()> {
     let file = format!("{name}.rs");
     fs::write(sources.path("src")?.join(&file), text)?;
     sources.edit("src/lib.rs", |source| {
@@ -111,7 +113,7 @@ fn mount(sources: &mut Sources, name: &str, text: &str) -> Result<()> {
     })
 }
 
-fn embed_unicode(sources: &mut Sources, patches: &Package) -> Result<()> {
+fn embed_unicode(sources: &mut PackageDir, patches: &Package) -> Result<()> {
     sources.edit("src/lib.rs", |source| {
         source.select(root())?.add_use(
             "use crate::unicode::{ident as unicode_ident, properties as unicode_properties};",
@@ -132,13 +134,10 @@ fn embed_unicode(sources: &mut Sources, patches: &Package) -> Result<()> {
     Ok(())
 }
 
-fn prepare(upstream: &Package, out: &Path, name: &str, version: &str) -> Result<Sources> {
-    let mut sources = upstream.prepare(out)?;
-    for file in ["Cargo.toml.orig", ".cargo_vcs_info.json", "Cargo.lock"] {
-        let path = sources.path(file)?;
-        if path.try_exists()? {
-            fs::remove_file(path)?;
-        }
+fn prepare(sources: &mut PackageDir, name: &str, version: &str) -> Result<()> {
+    let lock = sources.path("Cargo.lock")?;
+    if lock.try_exists()? {
+        fs::remove_file(lock)?;
     }
     let mit = format!(
         "Copyright (c) The Rust Project Contributors\nCopyright (c) 2026 zetaloop\n\n{}",
@@ -157,6 +156,7 @@ fn prepare(upstream: &Package, out: &Path, name: &str, version: &str) -> Result<
     } else {
         fs::write(sources.path("LICENSE-MIT")?, mit)?;
     }
+    let upstream = sources.package().clone();
     let data = upstream.data();
     sources.manifest(|manifest| {
         let package = table(manifest, "package")?;
@@ -186,8 +186,7 @@ fn prepare(upstream: &Package, out: &Path, name: &str, version: &str) -> Result<
             Value::Array(vec![".override-source".into()]),
         );
         Ok(())
-    })?;
-    Ok(sources)
+    })
 }
 
 fn table<'a>(manifest: &'a mut Manifest, name: &str) -> Result<&'a mut Manifest> {
