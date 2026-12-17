@@ -184,7 +184,7 @@ fn target_type<'db>(
     let ty = sema.type_of_expr(&expr)?.original;
     match expr {
         ast::Expr::ClosureExpr(c) => {
-            let ret = ty.as_callable(sema.db)?.return_type();
+            let ret = ty.as_callable(sema.db)?.return_type(sema.db);
             if c.async_token().is_some() {
                 ret.future_output(sema.db)
             } else {

@@ -14,21 +14,21 @@ default = ["build"]
 build = []
 
 [dependencies]
-base-db = { package = "ra_ap_base_db", version = "=0.0.369" }
+base-db = { package = "ra_ap_base_db", version = "=0.0.372" }
 cargo-config2 = "0.1.49"
 cargo_metadata = "0.23.1"
-cfg = { package = "ra_ap_cfg", version = "=0.0.369", features = ["syntax"] }
+cfg = { package = "ra_ap_cfg", version = "=0.0.372", features = ["syntax"] }
 flate2 = "1.1.11"
-hir = { package = "ra_ap_hir", version = "=0.0.369" }
-hir-def = { package = "ra_ap_hir_def", version = "=0.0.369" }
-hir-expand = { package = "ra_ap_hir_expand", version = "=0.0.369" }
-hir-ty = { package = "ra_ap_hir_ty", version = "=0.0.369" }
-parser = { package = "ra_ap_parser", version = "=0.0.369" }
-ra_ap_syntax = "=0.0.369"
+hir = { package = "ra_ap_hir", version = "=0.0.372" }
+hir-def = { package = "ra_ap_hir_def", version = "=0.0.372" }
+hir-expand = { package = "ra_ap_hir_expand", version = "=0.0.372" }
+hir-ty = { package = "ra_ap_hir_ty", version = "=0.0.372" }
+parser = { package = "ra_ap_parser", version = "=0.0.372" }
+ra_ap_syntax = "=0.0.372"
 salsa = { version = "0.28.7", default-features = false }
 serde_json = "1.0.157"
-span = { package = "ra_ap_span", version = "=0.0.369" }
-syntax-bridge = { package = "ra_ap_syntax-bridge", version = "=0.0.369" }
+span = { package = "ra_ap_span", version = "=0.0.372" }
+syntax-bridge = { package = "ra_ap_syntax-bridge", version = "=0.0.372" }
 tar = { version = "0.4.47", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 toml = { version = "1.2.3", features = ["preserve_order"] }
@@ -37,5 +37,5 @@ unicode-ident = "1.0.27"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 
 [build-dependencies]
-ra_ap_syntax = "=0.0.369"
+ra_ap_syntax = "=0.0.372"
 toml = "1.2.3"
