@@ -454,7 +454,7 @@ impl Location {
     pub fn available(&self, node: &SyntaxNode) -> bool {
         self.world
             .as_ref()
-            .is_none_or(|w| node.ancestors().all(|n| w.active(&self.krate, &n)))
+            .is_none_or(|w| self.ancestry(node).all(|n| w.active(&self.krate, &n)))
     }
     fn into_declaration(self) -> Declaration {
         Declaration {
@@ -591,12 +591,17 @@ impl Location {
                     .map(|frame| frame.tree.syntax().text_range()))
     }
 
+    fn ancestry(&self, node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+        node.ancestors().chain(
+            self.parents
+                .iter()
+                .rev()
+                .flat_map(|frame| frame.tree.syntax().ancestors().skip(1)),
+        )
+    }
+
     pub fn ancestors(&self) -> Vec<SyntaxNode> {
-        let mut nodes: Vec<_> = self.node.ancestors().collect();
-        for frame in self.parents.iter().rev() {
-            nodes.extend(frame.tree.syntax().ancestors().skip(1));
-        }
-        nodes
+        self.ancestry(&self.node).collect()
     }
 
     pub fn matching(
@@ -674,9 +679,7 @@ impl Location {
                     .ok()
             })
             .clone()?;
-        let mut input = Self::root(root, edition);
-        input.krate = self.krate.clone();
-        input.module = self.module.clone();
+        let mut input = self.at(root);
         input.parents = self.parents.clone();
         input.parents.push(MacroFrame {
             root: self.root.clone(),
