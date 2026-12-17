@@ -16,7 +16,7 @@ publish = false
 exclude = ["target/out"]
 
 [dependencies]
-override = "0.7"
+override = "0.8"
 either = "=1.19.0"
 ```
 
