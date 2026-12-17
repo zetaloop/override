@@ -55,6 +55,7 @@ fn interfaces(library: &Path, out: &Path) -> Result<()> {
         let mut directories = BTreeSet::from([directory.join("src")]);
         let mut seen = BTreeSet::new();
         let mut paths = BTreeSet::new();
+        let mut lowering = BTreeSet::new();
         while let Some(dir) = directories.pop_first() {
             if !seen.insert(dir.clone()) {
                 continue;
@@ -71,11 +72,41 @@ fn interfaces(library: &Path, out: &Path) -> Result<()> {
                 }
                 let text = fs::read_to_string(&path)?;
                 let root = SourceFile::parse(&text, edition).syntax_node();
+                let relative = path
+                    .strip_prefix(library)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 for attr in root.descendants().filter_map(ast::KeyValueMeta::cast) {
-                    if attr.path().is_some_and(|p| p.syntax().text() == "path")
-                        && let Some(ast::Expr::Literal(literal)) = attr.expr()
-                        && let Some(value) = ast::String::cast(literal.token())
-                        && let Ok(value) = value.value()
+                    let Some(key) = attr.path() else { continue };
+                    let Some(ast::Expr::Literal(literal)) = attr.expr() else {
+                        continue;
+                    };
+                    let Some(value) = ast::String::cast(literal.token()) else {
+                        continue;
+                    };
+                    let Ok(value) = value.value() else { continue };
+                    // HIR skips the operands of `for` and `?` without these lang items.
+                    if key.syntax().text() == "lang"
+                        && matches!(
+                            value.as_ref(),
+                            "into_iter"
+                                | "next"
+                                | "Some"
+                                | "None"
+                                | "branch"
+                                | "Continue"
+                                | "Break"
+                        )
+                    {
+                        lowering.insert(relative.clone());
+                        let mut file = relative.as_str();
+                        while let Some((parent, _)) = file.rsplit_once('/') {
+                            lowering.insert(format!("{parent}/mod.rs"));
+                            lowering.insert(format!("{parent}.rs"));
+                            file = parent;
+                        }
+                    }
+                    if key.syntax().text() == "path"
                         && let Ok(target) = fs::canonicalize(path.with_file_name(value.as_ref()))
                         && target.starts_with(library)
                         && !target.starts_with(&directory)
@@ -84,27 +115,28 @@ fn interfaces(library: &Path, out: &Path) -> Result<()> {
                         directories.insert(parent.to_owned());
                     }
                 }
-                let relative = path.strip_prefix(library)?;
-                let target = out.join("sysroot").join(relative);
+                let target = out.join("sysroot").join(&relative);
                 fs::create_dir_all(target.parent().ok_or("missing interface directory")?)?;
                 fs::write(target, interface(root))?;
-                paths.insert(relative.to_string_lossy().replace('\\', "/"));
+                paths.insert(relative);
             }
         }
         for (i, path) in paths.into_iter().enumerate() {
-            if path.split_once("/src/").is_some_and(|(_, p)| {
-                matches!(
-                    p,
-                    "lib.rs"
-                        | "macros.rs"
-                        | "macros/mod.rs"
-                        | "panic.rs"
-                        | "thread/mod.rs"
-                        | "thread/local.rs"
-                        | "prelude/mod.rs"
-                        | "prelude/v1.rs"
-                )
-            }) {
+            if lowering.contains(&path)
+                || path.split_once("/src/").is_some_and(|(_, p)| {
+                    matches!(
+                        p,
+                        "lib.rs"
+                            | "macros.rs"
+                            | "macros/mod.rs"
+                            | "panic.rs"
+                            | "thread/mod.rs"
+                            | "thread/local.rs"
+                            | "prelude/mod.rs"
+                            | "prelude/v1.rs"
+                    )
+                })
+            {
                 writeln!(macros, "        CRATES[{k}].2[{i}],")?;
             }
             writeln!(
