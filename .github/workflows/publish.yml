@@ -43,27 +43,28 @@ jobs:
           gh release view "$RELEASE_TAG" --json isDraft | jq -e '.isDraft == false'
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Generate crates
+        run: |
+          rustup component add rust-src --toolchain stable
+          cargo +stable run --locked --manifest-path patches/Cargo.toml
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
       - name: Publish generated crates
         run: |
-          version=$(cargo +stable metadata --manifest-path patches/Cargo.toml --no-deps --format-version 1 | jq -r '.packages[0].version')
+          manifest=patches/target/out/Cargo.toml
+          packages=$(cargo +stable metadata --manifest-path "$manifest" --no-deps --format-version 1 | jq -r '.packages[] | [.name, .version] | @tsv')
           missing=()
-          for crate in override-lexer override-format override-parser override-syntax override-span override-tt override-syntax-bridge override-mbe override-cfg override-base-db override-hir-expand override-hir-def override-hir-ty override-hir-ide override-hir; do
+          while read -r crate version; do
             code=$(curl -sS -o /dev/null -w '%{http_code}' -A "$USER_AGENT" "https://crates.io/api/v1/crates/$crate/$version")
             case "$code" in
               200) echo "$crate $version already published" ;;
-              404) missing+=("$crate") ;;
+              404) missing+=(-p "$crate") ;;
               *) echo "crates.io answered $code for $crate $version"; exit 1 ;;
             esac
             sleep 1
-          done
+          done <<< "$packages"
           if ((${#missing[@]})); then
-            rustup component add rust-src --toolchain stable
-            cargo +stable run --locked --manifest-path patches/Cargo.toml
-            for crate in "${missing[@]}"; do
-              cargo +stable publish --manifest-path "patches/target/out/$crate/Cargo.toml"
-            done
+            cargo +stable publish --manifest-path "$manifest" "${missing[@]}"
           fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

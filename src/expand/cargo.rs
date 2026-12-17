@@ -299,7 +299,11 @@ impl Input {
                     }
                 }
                 edges.push((edge, target_key));
-                let directory = p.directory().to_owned();
+                let directory = self
+                    .members
+                    .get(&p.index)
+                    .cloned()
+                    .unwrap_or_else(|| p.directory().to_owned());
                 pending.push((p, t, dep_host, directory, features));
             }
             units[id].0.available = available;

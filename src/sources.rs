@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
+    rc::Rc,
 };
 
 use cargo_metadata::Target;
@@ -12,11 +13,12 @@ use crate::{
     package::{edition, output},
 };
 
-mod manifest;
+pub(crate) mod manifest;
 
 pub struct PackageDir {
     target: Option<Target>,
-    parsed: std::rc::Rc<crate::expand::cargo::Parsed>,
+    parsed: Rc<crate::expand::cargo::Parsed>,
+    pub(crate) members: Rc<BTreeMap<usize, PathBuf>>,
     package: Package,
     directory: PathBuf,
     edition: Edition,
@@ -210,6 +212,7 @@ impl Package {
         Ok(PackageDir {
             target: None,
             parsed: Default::default(),
+            members: Default::default(),
             package: self.clone(),
             directory: destination,
             edition: self.edition()?,
@@ -247,6 +250,7 @@ impl PackageDir {
         let mut source = Source::parse(&original, self.edition)?;
         source.input = Some(Input {
             parsed: self.parsed.clone(),
+            members: self.members.clone(),
             package: self.package.clone(),
             target: self.target.clone(),
             directory: self.directory.clone(),
@@ -292,7 +296,8 @@ fn relative_path(path: &Path) -> Result<()> {
 
 #[derive(Clone)]
 pub(crate) struct Input {
-    pub parsed: std::rc::Rc<crate::expand::cargo::Parsed>,
+    pub parsed: Rc<crate::expand::cargo::Parsed>,
+    pub members: Rc<BTreeMap<usize, PathBuf>>,
     pub package: Package,
     pub target: Option<Target>,
     pub directory: PathBuf,

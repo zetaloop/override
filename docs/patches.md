@@ -80,19 +80,31 @@ sources.edit("src/worker.rs", |source| {
 
 ## Publishing related crates
 
-When another generated crate depends on `either`, rewrite its manifest entry to point at `checked-either` while keeping the `either` dependency key:
+Suppose `engine` depends on `adapter`, which depends on `either`. To ship `engine` with the edited `either`, supply the product and the dependencies you plan to edit:
 
 ```rust
-sources.manifest(|manifest| {
-    let dependency = manifest["dependencies"]["either"].as_table_mut().unwrap();
-    dependency.insert("package".into(), "checked-either".into());
-    dependency.insert("version".into(), "=0.1.0".into());
-    dependency.insert("path".into(), "../checked-either".into());
+let adapter = engine.dependency("adapter")?;
+let either = adapter.dependency("either")?;
+let workspace = r#override::Workspace::derive(&[engine], &[either], "0.1.0", |p| {
+    format!("checked-{}", p.data().name)
+})?;
+workspace.patch(out, |name, sources| {
+    if name == "checked-either" {
+        sources.edit("src/lib.rs", |source| {
+            source.select(item("Either"))?.add_attribute("#[must_use]")
+        })?;
+    }
     Ok(())
 })?;
 ```
 
-Add a workspace `Cargo.toml` under `target/out` listing the generated crates, then run `cargo publish --workspace` from that directory. See [patches/src/main.rs](../patches/src/main.rs) for a multi-crate setup.
+`Workspace::derive` follows normal and build dependencies from the products in one Cargo graph. It includes `adapter` automatically. Declare the products as direct dependencies of the patch workspace so Cargo can resolve all their features, including optional paths to the edited crates. When using `Package::from_metadata`, supply a graph covering the features you ship.
+
+`members()` yields dependencies before their users. Edits to a dependency are visible when editing the packages that use it. Give each member a distinct package name, including when multiple versions of an upstream package occur in the graph.
+
+`patch` prepares the members with local paths and exact versions for dependencies within the group. Rust imports, feature names and platform conditions stay in place. Include a test-only crate among the products to generate it too. For an additional dependency introduced by the patch, `workspace.dependency(&package)` gives the corresponding manifest table.
+
+Run `cargo publish --workspace` from the generated workspace. See [patches/src/main.rs](../patches/src/main.rs) for a multi-crate setup.
 
 ## Using an existing metadata graph
 

@@ -12,6 +12,7 @@ pub struct Package {
     pub(crate) graph: Arc<Metadata>,
     pub(crate) index: usize,
     pub(crate) config: Option<Arc<BTreeMap<String, SourceConfigValue>>>,
+    pub(crate) root: Option<usize>,
 }
 
 impl Package {
@@ -21,18 +22,31 @@ impl Package {
 
     pub fn load(manifest: impl AsRef<Path>) -> Result<Self> {
         let manifest = fs::canonicalize(manifest)?;
-        let context = manifest.parent().ok_or("manifest has no parent")?;
-        let graph = MetadataCommand::new()
-            .manifest_path(&manifest)
-            .current_dir(context)
-            .features(CargoOpt::AllFeatures)
-            .exec()?;
+        let package = Self::load_graph(&manifest, Vec::new())?;
+        let config = Config::load_with_cwd(package.directory())?;
+        Ok(package.config(config))
+    }
+
+    fn load_graph(manifest: &Path, features: Vec<String>) -> Result<Self> {
+        let mut command = MetadataCommand::new();
+        command
+            .manifest_path(manifest)
+            .current_dir(manifest.parent().ok_or("manifest has no parent")?)
+            .features(CargoOpt::AllFeatures);
+        if !features.is_empty() {
+            command
+                .features(CargoOpt::SomeFeatures(features))
+                .other_options(vec!["--locked".into()]);
+        }
+        let graph = command.exec()?;
         let id = graph
             .root_package()
             .ok_or_else(|| format!("Cargo metadata has no package at {}", manifest.display()))?
             .id
             .clone();
-        Ok(Self::from_metadata(graph, &id)?.config(Config::load_with_cwd(context)?))
+        let mut package = Self::from_metadata(graph, &id)?;
+        package.root = Some(package.index);
+        Ok(package)
     }
 
     pub fn from_metadata(graph: Metadata, id: &PackageId) -> Result<Self> {
@@ -45,12 +59,48 @@ impl Package {
             graph: Arc::new(graph),
             index,
             config: None,
+            root: None,
         })
     }
 
     pub fn config(mut self, config: Config) -> Self {
         self.config = Some(Arc::new(config.source));
         self
+    }
+
+    pub(crate) fn for_products(products: &[Self]) -> Result<Self> {
+        let first = products.first().ok_or("missing workspace product")?;
+        let Some(index) = first.root else {
+            return Ok(first.clone());
+        };
+        // --all-features applies to workspace members, not their dependencies.
+        let root = Self {
+            index,
+            ..first.clone()
+        };
+        let mut features = Vec::new();
+        for dep in &root.data().dependencies {
+            if !products.iter().any(|p| p.data().name == dep.name) {
+                continue;
+            }
+            if let Some(package) = root.resolved_dependency(dep)?
+                && products.iter().any(|p| p.data().id == package.data().id)
+            {
+                let alias = dependency_name(dep);
+                let active = &package.node()?.features;
+                for name in package.data().features.keys() {
+                    if !active.iter().any(|f| f.as_str() == name) {
+                        features.push(format!("{alias}/{name}"));
+                    }
+                }
+            }
+        }
+        if features.is_empty() {
+            return Ok(root);
+        }
+        let mut expanded = Self::load_graph(root.data().manifest_path.as_std_path(), features)?;
+        expanded.config = root.config;
+        Ok(expanded)
     }
 
     pub fn data(&self) -> &cargo_metadata::Package {
@@ -151,19 +201,20 @@ impl Package {
         })
     }
 
-    pub(crate) fn resolved_dependency(&self, dependency: &Dependency) -> Result<Option<Self>> {
-        let resolve = self
-            .graph
+    fn node(&self) -> Result<&cargo_metadata::Node> {
+        self.graph
             .resolve
             .as_ref()
-            .ok_or("Cargo metadata has no dependency graph")?;
-        let node = resolve
+            .ok_or("Cargo metadata has no dependency graph")?
             .nodes
             .iter()
             .find(|node| node.id == self.data().id)
-            .ok_or("package has no dependency node")?;
+            .ok_or_else(|| "package has no dependency node".into())
+    }
+
+    pub(crate) fn resolved_dependency(&self, dependency: &Dependency) -> Result<Option<Self>> {
         let mut candidates = Vec::new();
-        for edge in &node.deps {
+        for edge in &self.node()?.deps {
             let Some(index) = self
                 .graph
                 .packages
@@ -214,9 +265,8 @@ impl Package {
         }
         match candidates.as_slice() {
             [index] => Ok(Some(Self {
-                graph: self.graph.clone(),
                 index: *index,
-                config: self.config.clone(),
+                ..self.clone()
             })),
             [] => Ok(None),
             _ => Err(format!(

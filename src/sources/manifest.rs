@@ -115,7 +115,48 @@ pub(super) fn prepare(
         *lints = inherit("lints", None)?.1;
     }
 
-    let mut dependencies = |table: &mut Manifest, target: Option<&Platform>| -> Result<()> {
+    dependencies(package, &mut manifest, |alias, dep, entry| {
+        let base = if inherited(entry) {
+            let (dir, template) = inherit("dependencies", Some(alias))?;
+            let mut detail = match template {
+                Value::String(version) => toml::toml! { version = (version) },
+                Value::Table(table) => table,
+                _ => return Err(format!("invalid workspace dependency `{alias}`").into()),
+            };
+            if !dep.features.is_empty() {
+                detail.insert("features".into(), dep.features.clone().into());
+            }
+            detail.remove("default_features");
+            detail.remove("default-features");
+            if !dep.uses_default_features {
+                detail.insert("default-features".into(), false.into());
+            }
+            if dep.optional {
+                detail.insert("optional".into(), true.into());
+            }
+            *entry = detail.into();
+            dir
+        } else {
+            source.to_owned()
+        };
+        if let Some(path) = entry.get_mut("path")
+            && let Some(relative) = path.as_str()
+        {
+            *path = base.join(relative).into_string().into();
+        }
+        Ok(())
+    })?;
+    Ok((manifest != original)
+        .then(|| toml::to_string(&manifest))
+        .transpose()?)
+}
+
+pub(crate) fn dependencies(
+    package: &Package,
+    manifest: &mut Manifest,
+    mut edit: impl FnMut(&mut String, &cargo_metadata::Dependency, &mut Value) -> Result<()>,
+) -> Result<()> {
+    let mut visit = |table: &mut Manifest, target: Option<&Platform>| -> Result<()> {
         for (section, entries) in table {
             let kind = match section.as_str() {
                 "dependencies" => DependencyKind::Normal,
@@ -123,61 +164,40 @@ pub(super) fn prepare(
                 "dev-dependencies" | "dev_dependencies" => DependencyKind::Development,
                 _ => continue,
             };
-            for (alias, entry) in entries.as_table_mut().into_iter().flatten() {
-                let base = if inherited(entry) {
-                    let (dir, template) = inherit("dependencies", Some(alias))?;
-                    let dep = data
-                        .dependencies
-                        .iter()
-                        .find(|dep| {
-                            dependency_name(dep) == alias
-                                && dep.kind == kind
-                                && dep.target.as_ref() == target
-                        })
-                        .ok_or_else(|| {
-                            format!("Cargo metadata has no declaration for `{alias}` in {section}")
-                        })?;
-                    let mut detail = match template {
-                        Value::String(version) => toml::toml! { version = (version) },
-                        Value::Table(table) => table,
-                        _ => return Err(format!("invalid workspace dependency `{alias}`").into()),
-                    };
-                    if !dep.features.is_empty() {
-                        detail.insert("features".into(), dep.features.clone().into());
-                    }
-                    detail.remove("default_features");
-                    detail.remove("default-features");
-                    if !dep.uses_default_features {
-                        detail.insert("default-features".into(), false.into());
-                    }
-                    if dep.optional {
-                        detail.insert("optional".into(), true.into());
-                    }
-                    *entry = detail.into();
-                    dir
-                } else {
-                    source.to_owned()
-                };
-                if let Some(path) = entry.get_mut("path")
-                    && let Some(relative) = path.as_str()
-                {
-                    *path = base.join(relative).into_string().into();
+            let entries = entries
+                .as_table_mut()
+                .ok_or("expected a dependency table")?;
+            for (mut alias, mut entry) in std::mem::take(entries) {
+                let dep = package
+                    .data()
+                    .dependencies
+                    .iter()
+                    .find(|dep| {
+                        dependency_name(dep) == alias
+                            && dep.kind == kind
+                            && dep.target.as_ref() == target
+                    })
+                    .ok_or_else(|| {
+                        format!("Cargo metadata has no declaration for `{alias}` in {section}")
+                    })?;
+                edit(&mut alias, dep, &mut entry)?;
+                if entries.contains_key(&alias) {
+                    return Err(format!("duplicate dependency `{alias}` in {section}").into());
                 }
+                entries.insert(alias, entry);
             }
         }
         Ok(())
     };
-    dependencies(&mut manifest, None)?;
+    visit(manifest, None)?;
     if let Some(targets) = manifest.get_mut("target").and_then(Value::as_table_mut) {
         for (name, table) in targets {
             if let Some(table) = table.as_table_mut() {
-                dependencies(table, Some(&name.parse()?))?;
+                visit(table, Some(&name.parse()?))?;
             }
         }
     }
-    Ok((manifest != original)
-        .then(|| toml::to_string(&manifest))
-        .transpose()?)
+    Ok(())
 }
 
 fn inherited(value: &Value) -> bool {

@@ -4,7 +4,7 @@ mod edit;
 pub(crate) mod expand;
 pub(crate) mod flow;
 pub(crate) mod fragment;
-mod output;
+pub(crate) mod output;
 pub(crate) mod region;
 pub(crate) mod resolve;
 pub(crate) mod select;
@@ -15,6 +15,8 @@ pub(crate) mod symbol;
 pub(crate) mod package;
 #[cfg(feature = "build")]
 pub(crate) mod sources;
+#[cfg(feature = "build")]
+mod workspace;
 
 #[cfg(feature = "build")]
 pub use cargo_config2::Config;
@@ -28,6 +30,8 @@ pub use package::Package;
 pub use sources::PackageDir;
 #[cfg(feature = "build")]
 pub use toml::Table as Manifest;
+#[cfg(feature = "build")]
+pub use workspace::Workspace;
 
 pub use ra_ap_syntax::Edition;
 pub use region::Boundary;

@@ -5,6 +5,10 @@ use crate::Result;
 const MARKER: &str = ".override-source";
 const OWNER: &str = "Source directory prepared by override.\n";
 
+pub(crate) fn owned(path: &Path) -> bool {
+    fs::read_to_string(path.join(MARKER)).is_ok_and(|text| text == OWNER)
+}
+
 /// Install a staged source tree on the same filesystem, moving changed files.
 pub fn sync(staged: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
     let staged = staged.as_ref().canonicalize()?;
@@ -20,7 +24,7 @@ pub fn sync(staged: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
     let marker = output.join(MARKER);
     if fs::read_dir(&output)?.next().transpose()?.is_none() {
         fs::write(&marker, OWNER)?;
-    } else if fs::read_to_string(&marker).ok().as_deref() != Some(OWNER) {
+    } else if !owned(&output) {
         return Err(format!("{} is not a prepared source directory", output.display()).into());
     }
     install(&staged, &output, SystemTime::now(), true)
