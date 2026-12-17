@@ -118,6 +118,13 @@ pub(crate) struct Scope {
     owner: Option<DefWithBodyId>,
     file: hir_expand::HirFileId,
     expressions: Vec<(TextRange, ExprId)>,
+    statements: std::cell::OnceCell<Vec<StatementExpansion>>,
+}
+
+struct StatementExpansion {
+    block: ast::StmtList,
+    call: SyntaxNode,
+    file: hir_expand::HirFileId,
 }
 
 fn definition_source(
@@ -650,6 +657,7 @@ impl Scope {
                 owner: None,
                 file: caller.into(),
                 expressions: Vec::new(),
+                statements: Default::default(),
             });
         }
         let mut modules = crate_def_map(&*db, krate)
@@ -727,6 +735,7 @@ impl Scope {
                         owner: Some(owner),
                         file: loc.file_id,
                         expressions,
+                        statements: Default::default(),
                     });
                 }
             }
@@ -866,25 +875,16 @@ impl Scope {
         if !syntax.text_range().contains_range(caller_pos) {
             return None;
         }
-        let source = self.file.file_id()?;
-        let (_, map) = Body::with_source_map(db, owner);
+        self.file.file_id()?;
         let blocks = syntax
             .covering_element(caller_pos)
             .ancestors()
             .filter_map(ast::StmtList::cast);
         for block in blocks {
             let mut lists = vec![(self.file, block.syntax().clone())];
-            for (_, id) in map.expansions() {
-                let f = hir_expand::HirFileId::from(*id);
-                if let Some(origin) = f.original_call_node(db)
-                    && origin.file_id == source
-                    && block
-                        .syntax()
-                        .children()
-                        .filter_map(crate::symbol::statement_macro)
-                        .any(|m| m.syntax() == &origin.value)
-                {
-                    lists.push((f, sema.parse_or_expand(f)));
+            for expansion in self.statements() {
+                if expansion.block == block {
+                    lists.push((expansion.file, sema.parse_or_expand(expansion.file)));
                 }
             }
             for (file, list) in lists {
@@ -1413,6 +1413,33 @@ impl crate::condition::Case {
 }
 
 impl Scope {
+    fn statements(&self) -> &[StatementExpansion] {
+        let (Some(owner), Some(source)) = (self.owner, self.file.file_id()) else {
+            return &[];
+        };
+        self.statements.get_or_init(|| {
+            let db: &Db = &self.db;
+            let (_, map) = Body::with_source_map(db, owner);
+            map.expansions()
+                .filter_map(|(_, id)| {
+                    let file = hir_expand::HirFileId::from(*id);
+                    let origin = file.original_call_node(db)?;
+                    if origin.file_id != source {
+                        return None;
+                    }
+                    let call = origin.value;
+                    let stmt = call.ancestors().find(|n| {
+                        n.parent()
+                            .is_some_and(|p| ast::StmtList::can_cast(p.kind()))
+                    })?;
+                    let block = ast::StmtList::cast(stmt.parent()?)?;
+                    (crate::symbol::statement_macro(stmt)?.syntax() == &call)
+                        .then_some(StatementExpansion { block, call, file })
+                })
+                .collect()
+        })
+    }
+
     fn observe(&self, range: TextRange, name: &str, method: bool) {
         let Some(owner) = self.owner else {
             return;
@@ -1443,21 +1470,13 @@ impl Scope {
                 }
             }
         }
-        for (_, id) in map.expansions() {
-            let file = hir_expand::HirFileId::from(*id);
-            let Some(origin) = file.original_call_node(db) else {
-                continue;
-            };
-            if Some(origin.file_id) != self.file.file_id() {
-                continue;
-            }
-            let origin = &origin.value;
-            if !blocks.iter().any(|b| {
-                b.syntax()
-                    .children()
-                    .filter_map(crate::symbol::statement_macro)
-                    .any(|m| m.syntax() == origin)
-            }) {
+        for StatementExpansion {
+            block,
+            call: origin,
+            file,
+        } in self.statements()
+        {
+            if !blocks.contains(block) {
                 continue;
             }
             for n in file.parse_or_expand(db).children() {
