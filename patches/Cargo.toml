@@ -15,7 +15,7 @@ build = []
 
 [dependencies]
 base-db = { package = "ra_ap_base_db", version = "=0.0.369" }
-cargo-config2 = "0.1.45"
+cargo-config2 = "0.1.49"
 cargo_metadata = "0.23.1"
 cfg = { package = "ra_ap_cfg", version = "=0.0.369", features = ["syntax"] }
 flate2 = "1.1.11"
@@ -26,10 +26,10 @@ hir-ty = { package = "ra_ap_hir_ty", version = "=0.0.369" }
 parser = { package = "ra_ap_parser", version = "=0.0.369" }
 ra_ap_syntax = "=0.0.369"
 salsa = { version = "0.28.7", default-features = false }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 span = { package = "ra_ap_span", version = "=0.0.369" }
 syntax-bridge = { package = "ra_ap_syntax-bridge", version = "=0.0.369" }
-tar = { version = "0.4.46", default-features = false }
+tar = { version = "0.4.47", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 toml = { version = "1.2.3", features = ["preserve_order"] }
 triomphe = "0.1.17"

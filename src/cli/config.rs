@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    env,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -29,7 +28,9 @@ struct Store {
 }
 
 pub fn home() -> Result<PathBuf> {
-    cargo_config2::cargo_home_with_cwd(&env::current_dir()?)
+    cargo_config2::Config::load()?
+        .cargo_home()
+        .map(Path::to_owned)
         .ok_or_else(|| "Cargo home directory is unavailable".into())
 }
 
