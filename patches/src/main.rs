@@ -21,32 +21,37 @@ fn main() -> Result<()> {
         };
         format!("override-{}", suffix.replace('_', "-"))
     })?;
-    workspace.patch(out, |name, sources| {
-        prepare(sources, name)?;
-        if name == "override-lexer" {
-            embed_unicode(sources, &patches)?;
-        }
-        if name == "override-hir" {
-            let out = sources.path("src/sysroot")?;
-            for &(_, _, files) in r#override::sysroot::CRATES {
-                for &(path, text) in files {
-                    let file = out.join(path);
-                    fs::create_dir_all(file.parent().ok_or("missing interface directory")?)?;
-                    fs::write(file, text)?;
-                }
+    workspace.patch(out, |workspace| {
+        for (name, sources) in workspace.members() {
+            prepare(sources, name)?;
+            match name {
+                "override-lexer" => embed_unicode(sources, &patches)?,
+                "override-hir" => embed_sysroot(sources)?,
+                _ => {}
             }
-            fs::write(
-                sources.path("COPYRIGHT-library.html")?,
-                include_bytes!(concat!(env!("OUT_DIR"), "/COPYRIGHT-library.html")),
-            )?;
-            mount(
-                sources,
-                "sysroot",
-                include_str!(concat!(env!("OUT_DIR"), "/sysroot.rs")),
-            )?;
         }
         Ok(())
     })
+}
+
+fn embed_sysroot(sources: &mut PackageDir) -> Result<()> {
+    let out = sources.path("src/sysroot")?;
+    for &(_, _, files) in r#override::sysroot::CRATES {
+        for &(path, text) in files {
+            let file = out.join(path);
+            fs::create_dir_all(file.parent().ok_or("missing interface directory")?)?;
+            fs::write(file, text)?;
+        }
+    }
+    fs::write(
+        sources.path("COPYRIGHT-library.html")?,
+        include_bytes!(concat!(env!("OUT_DIR"), "/COPYRIGHT-library.html")),
+    )?;
+    mount(
+        sources,
+        "sysroot",
+        include_str!(concat!(env!("OUT_DIR"), "/sysroot.rs")),
+    )
 }
 
 fn mount(sources: &mut PackageDir, name: &str, text: &str) -> Result<()> {
@@ -132,10 +137,6 @@ fn prepare(sources: &mut PackageDir, name: &str) -> Result<()> {
         package.insert(
             "repository".into(),
             "https://github.com/zetaloop/override".into(),
-        );
-        package.insert(
-            "exclude".into(),
-            Value::Array(vec![".override-source".into()]),
         );
         Ok(())
     })

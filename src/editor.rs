@@ -31,7 +31,7 @@ pub use sources::PackageDir;
 #[cfg(feature = "build")]
 pub use toml::Table as Manifest;
 #[cfg(feature = "build")]
-pub use workspace::Workspace;
+pub use workspace::{Workspace, WorkspaceDir};
 
 pub use ra_ap_syntax::Edition;
 pub use region::Boundary;

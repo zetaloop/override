@@ -96,21 +96,29 @@ let either = adapter.dependency("either")?;
 let workspace = r#override::Workspace::derive(&[engine], &[either], "0.1.0", |p| {
     format!("checked-{}", p.data().name)
 })?;
-workspace.patch(out, |name, sources| {
-    if name == "checked-either" {
-        sources.edit("src/lib.rs", |source| {
-            source.select(item("Either"))?.add_attribute("#[must_use]")
-        })?;
+workspace.patch(out, |workspace| {
+    for (name, sources) in workspace.members() {
+        if name == "checked-either" {
+            sources.edit("src/lib.rs", |source| {
+                source.select(item("Either"))?.add_attribute("#[must_use]")
+            })?;
+        }
     }
-    Ok(())
+    workspace.manifest(|manifest| {
+        let profile: r#override::Manifest = "[dev]\ndebug = 1".parse()?;
+        manifest.insert("profile".into(), profile.into());
+        Ok(())
+    })
 })?;
 ```
 
 `Workspace::derive` follows normal and build dependencies from the products in one Cargo graph. It includes `adapter` automatically. Declare the products as direct dependencies of the patch workspace so Cargo can resolve all their features, including optional paths to the edited crates. When using `Package::from_metadata`, supply a graph covering the features you ship.
 
-`members()` yields dependencies before their users. Edits to a dependency are visible when editing the packages that use it. Give each member a distinct package name, including when multiple versions of an upstream package occur in the graph.
+`patch` gives the closure a `WorkspaceDir` containing the root manifest and all member packages. `members()` yields dependencies before their users. Edits to a dependency are visible when editing the packages that use it. Give each member a distinct package name, including when multiple versions of an upstream package occur in the graph.
 
-`patch` prepares the members with local paths and exact versions for dependencies within the group. Rust imports, feature names and platform conditions stay in place. Include a test-only crate among the products to generate it too. For an additional dependency introduced by the patch, `workspace.dependency(&package)` gives the corresponding manifest table.
+`manifest` writes the root `Cargo.toml` immediately. To resolve a lockfile, copy the starting lockfile to `workspace.path("Cargo.lock")?` and run `cargo update --workspace` in `workspace.directory()` inside the closure. Return an error if the command fails. Only a successful closure updates the output, using the same [workspace synchronization](#supplying-your-own-sources) as `sync_workspace`.
+
+Dependencies within the group use local paths and exact versions. Rust imports, feature names and platform conditions stay in place. Include a test-only crate among the products to generate it too. For an additional dependency introduced by the patch, `workspace.dependency(&package)` on the derived `Workspace` gives the corresponding manifest table.
 
 Run `cargo publish --workspace` from the generated workspace. See [patches/src/main.rs](../patches/src/main.rs) for a multi-crate setup.
 

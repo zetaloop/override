@@ -19,7 +19,7 @@ fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-pub(crate) fn owned(path: &Path) -> bool {
+fn owned(path: &Path) -> bool {
     fs::read_to_string(path.join(MARKER)).is_ok_and(|text| text == OWNER)
 }
 

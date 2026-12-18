@@ -31,15 +31,14 @@ impl Package {
         edit: impl FnOnce(&mut PackageDir) -> Result<()>,
     ) -> Result<()> {
         let output = std::path::absolute(output)?;
-        let parent = output.parent().ok_or("missing output parent")?;
-        fs::create_dir_all(parent)?;
-        let stage = tempfile::tempdir_in(parent)?;
+        let stage = self.stage(&output)?;
         let mut sources = self.prepare(stage.path())?;
         edit(&mut sources)?;
-        self.install(stage.path(), &output)
+        sources.finish()?;
+        crate::sync(stage.path(), output)
     }
 
-    pub(crate) fn install(&self, staged: &Path, output: &Path) -> Result<()> {
+    pub(crate) fn stage(&self, output: &Path) -> Result<tempfile::TempDir> {
         if output.try_exists()? {
             let destination = output.canonicalize()?;
             if self.graph.packages.iter().any(|package| {
@@ -49,13 +48,9 @@ impl Package {
                 return Err("source output contains a package input".into());
             }
         }
-        for name in ["Cargo.toml.orig", ".cargo_vcs_info.json"] {
-            let path = staged.join(name);
-            if path.try_exists()? {
-                fs::remove_file(path)?;
-            }
-        }
-        crate::sync(staged, output)
+        let parent = output.parent().ok_or("missing output parent")?;
+        fs::create_dir_all(parent)?;
+        Ok(tempfile::tempdir_in(parent)?)
     }
 
     pub(crate) fn prepare(&self, destination: &Path) -> Result<PackageDir> {
@@ -221,6 +216,16 @@ impl Package {
 }
 
 impl PackageDir {
+    pub(crate) fn finish(&self) -> Result<()> {
+        for name in ["Cargo.toml.orig", ".cargo_vcs_info.json"] {
+            let path = self.directory.join(name);
+            if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn package(&self) -> &Package {
         &self.package
     }
@@ -238,8 +243,7 @@ impl PackageDir {
     }
 
     pub fn path(&self, relative: impl AsRef<Path>) -> Result<PathBuf> {
-        relative_path(relative.as_ref())?;
-        Ok(self.directory.join(relative))
+        path(&self.directory, relative.as_ref())
     }
 
     pub fn read(&self, relative: impl AsRef<Path>) -> Result<Source> {
@@ -275,12 +279,13 @@ impl PackageDir {
     }
 
     pub fn manifest(&mut self, edit: impl FnOnce(&mut Manifest) -> Result<()>) -> Result<()> {
-        let path = self.directory.join("Cargo.toml");
-        let mut manifest = toml::from_str(&fs::read_to_string(&path)?)?;
-        edit(&mut manifest)?;
-        fs::write(path, toml::to_string(&manifest)?)?;
-        Ok(())
+        manifest::edit(&self.directory, edit)
     }
+}
+
+pub(crate) fn path(directory: &Path, relative: &Path) -> Result<PathBuf> {
+    relative_path(relative)?;
+    Ok(directory.join(relative))
 }
 
 fn relative_path(path: &Path) -> Result<()> {
@@ -289,7 +294,7 @@ fn relative_path(path: &Path) -> Result<()> {
             .components()
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
     {
-        return Err(format!("expected a relative package path, got {}", path.display()).into());
+        return Err(format!("expected a relative path, got {}", path.display()).into());
     }
     Ok(())
 }

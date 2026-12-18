@@ -12,6 +12,14 @@ use crate::{
     package::{dependency_name, output},
 };
 
+pub(crate) fn edit(directory: &Path, edit: impl FnOnce(&mut Manifest) -> Result<()>) -> Result<()> {
+    let path = directory.join("Cargo.toml");
+    let mut manifest = toml::from_str(&fs::read_to_string(&path)?)?;
+    edit(&mut manifest)?;
+    fs::write(path, toml::to_string(&manifest)?)?;
+    Ok(())
+}
+
 pub(super) fn prepare(
     package: &Package,
     files: &BTreeMap<PathBuf, PathBuf>,
