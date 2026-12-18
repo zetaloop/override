@@ -31,7 +31,7 @@ syntax-bridge = { package = "override-syntax-bridge", version = "0.9.0" }
 tar = { version = "0.4.47", optional = true, default-features = false }
 tempfile = { version = "3.27.0", default-features = false, optional = true }
 toml = { version = "1.2.3", optional = true }
-toml_edit = { version = "0.25.21", optional = true }
+toml_edit = { version = "0.25.22", optional = true }
 triomphe = { version = "0.1.17" }
 
 [features]
