@@ -16,7 +16,7 @@ publish = false
 exclude = ["target/out"]
 
 [dependencies]
-override = "0.8"
+override = "0.9"
 
 [target.'cfg(any())'.dependencies]
 either = "=1.19.0"
