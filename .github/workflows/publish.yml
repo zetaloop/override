@@ -105,14 +105,6 @@ jobs:
         with:
           name: cargo-lock
       - run: rustup update stable
-      - uses: mlugg/setup-zig@v2
-        if: runner.os == 'Linux'
-        with:
-          cache-key: ${{ matrix.target }}
-      - uses: taiki-e/install-action@v2
-        if: runner.os == 'Linux'
-        with:
-          tool: cargo-zigbuild
       - uses: taiki-e/upload-rust-binary-action@v1
         id: package
         with:
