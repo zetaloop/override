@@ -1,10 +1,10 @@
 # Patch workspaces
 
-A patch workspace keeps your edits to an upstream dependency in a small Rust program that generates an updated crate ready to depend on or publish.
+A patch workspace is a small Rust project that generates an edited copy of a dependency. You can publish the result as an ordinary crate. Only the maintainer needs to run the patch program.
 
 ## Declare the upstream packages
 
-Suppose your project uses `either` and you want `#[must_use]` on `Either`. Create a dedicated workspace in `patches/Cargo.toml` pinning the upstream crate:
+Suppose you want the compiler to warn when someone discards an `Either` value. Create a separate workspace for the patch in `patches/Cargo.toml`.
 
 ```toml
 [package]
@@ -17,24 +17,30 @@ exclude = ["target/out"]
 
 [dependencies]
 override = "0.8"
+
+[target.'cfg(any())'.dependencies]
 either = "=1.19.0"
 ```
 
+The `cfg(any())` condition never matches a build target. Cargo includes `either` in the dependency graph that override reads, but skips compiling it for the patch program. This lets you patch a crate that doesn't yet build on your platform.
+
 ## Prepare, edit and write
 
-In `patches/src/main.rs`, add `#[must_use]` to `Either` and rename the package to `checked-either`:
+In `patches/src/main.rs`, add `#[must_use]` to the enum and give the edited crate its own package name.
 
 ```rust
 use std::path::Path;
-use r#override::{Package, Result, item};
+use r#override::{Package, Result, Source, item};
+
+fn mark_either(source: &mut Source) -> Result<()> {
+    source.select(item("Either"))?.add_attribute("#[must_use]")
+}
 
 fn main() -> Result<()> {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/out/checked-either");
     let upstream = Package::load(env!("CARGO_MANIFEST_PATH"))?.dependency("either")?;
     upstream.patch(out, |sources| {
-        sources.edit("src/lib.rs", |source| {
-            source.select(item("Either"))?.add_attribute("#[must_use]")
-        })?;
+        sources.edit("src/lib.rs", mark_either)?;
         sources.manifest(|manifest| {
             let package = manifest["package"].as_table_mut().unwrap();
             package.insert("name".into(), "checked-either".into());
@@ -46,34 +52,26 @@ fn main() -> Result<()> {
 }
 ```
 
-`patch` gives the closure a `PackageDir` populated from the registry archive, vendored file list, or Cargo package file list. When the closure succeeds, the output directory mirrors the edited tree. Unchanged files keep their identity and modification time. Keep build products outside that directory.
-
-### Supplying your own sources
-
-`r#override::sync(staged, output)` mirrors a disposable source tree into an empty or previously generated directory on the same filesystem. For a workspace that shares its output directory with other tools, pass the directories you generate in full to `sync_workspace`. Both functions are available with default features disabled.
-
-```rust
-r#override::sync_workspace(staged, output, ["engine", "crates/adapter"])?;
-```
-
-Here `engine/` and `crates/adapter/` mirror the staged trees exactly. Other staged files, such as `Cargo.lock` and `.cargo/config.toml`, are managed individually. The `.override-source` file at the workspace root records these paths so a later run can remove a retired package or configuration file while leaving unrelated files such as `.cargo/local.toml` alone.
+Each run starts from a fresh copy of the upstream package. `patch` updates the output only when the closure succeeds. Unchanged files keep their timestamps, so Cargo can reuse previous builds.
 
 ## Trying the edited crate
 
-Run `cargo run --manifest-path patches/Cargo.toml`, then point your project's `either` dependency at the generated crate:
+Run `cargo run --manifest-path patches/Cargo.toml`. In your application's `Cargo.toml`, keep the dependency name `either` so that existing imports such as `use either::Either` still work.
 
 ```toml
 [dependencies]
 either = { package = "checked-either", path = "patches/target/out/checked-either" }
 ```
 
-Existing code continues to import `either::Either`, and discarding an `Either` value now triggers a compiler warning. To publish, run `cargo publish --manifest-path patches/target/out/checked-either/Cargo.toml` and switch `path` to `version = "0.1.0"`.
+This changes your application's direct dependency. If another crate also depends on `either`, see [Publishing related crates](#publishing-related-crates).
+
+To publish the edited crate, run `cargo publish --manifest-path patches/target/out/checked-either/Cargo.toml` and replace `path` with `version = "0.1.0"`.
 
 ## Editing across files
 
-Paths passed to `edit` and `read` are relative to the prepared directory. Each file is analyzed within its Cargo target, which supplies its module path and dependencies. To analyze files in another target such as a build script, call `sources.target(upstream.build_script()?)?` first.
+Inside `patch`, `sources.edit` and `sources.read` resolve names using the package's modules and Cargo dependencies. An edit to one file is visible when you edit another. To select a particular target, such as the build script, call `sources.target(upstream.build_script()?)?` first.
 
-Code that only appears during a build, such as a file the build script writes to `OUT_DIR`, can be attached to its module:
+If a build script normally writes a module to `OUT_DIR`, you can [supply just the declarations](editing.md#supplying-declarations) your edit needs.
 
 ```rust
 let generated = Source::parse("pub struct Id(pub u32);", upstream.edition()?)?;
@@ -84,47 +82,54 @@ sources.edit("src/worker.rs", |source| {
 })?;
 ```
 
-`edit` writes the file when the closure succeeds, and `sources.path("config.txt")?` returns the path to any other file in the prepared copy. See [Editing Rust](editing.md) for the editing API.
-
 ## Publishing related crates
 
-Suppose `engine` depends on `adapter`, which depends on `either`. To ship `engine` with the edited `either`, supply the product and the dependencies you plan to edit:
+Suppose `engine` depends on `adapter`, which depends on `either`. Publishing `checked-either` alone won't change what `adapter` uses. `Workspace::derive` finds the intermediate crates and rewrites their dependencies so you can publish the whole group.
+
+In `patches/Cargo.toml`, replace the dependency on `either` with a direct dependency on `engine`. This lets override include dependencies that only appear when a feature of `engine` is enabled.
 
 ```rust
+let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/out");
+let engine = Package::load(env!("CARGO_MANIFEST_PATH"))?.dependency("engine")?;
 let adapter = engine.dependency("adapter")?;
 let either = adapter.dependency("either")?;
 let workspace = r#override::Workspace::derive(&[engine], &[either], "0.1.0", |p| {
     format!("checked-{}", p.data().name)
 })?;
-workspace.patch(out, |workspace| {
-    for (name, sources) in workspace.members() {
+
+workspace.patch(out, |dir| {
+    for (name, sources) in dir.members() {
         if name == "checked-either" {
-            sources.edit("src/lib.rs", |source| {
-                source.select(item("Either"))?.add_attribute("#[must_use]")
-            })?;
+            sources.edit("src/lib.rs", mark_either)?;
         }
     }
-    workspace.manifest(|manifest| {
-        let profile: r#override::Manifest = "[dev]\ndebug = 1".parse()?;
-        manifest.insert("profile".into(), profile.into());
-        Ok(())
-    })
+    Ok(())
 })?;
 ```
 
-`Workspace::derive` follows normal and build dependencies from the products in one Cargo graph. It includes `adapter` automatically. Declare the products as direct dependencies of the patch workspace so Cargo can resolve all their features, including optional paths to the edited crates. When using `Package::from_metadata`, supply a graph covering the features you ship.
+`dir.members()` visits `checked-either`, `checked-adapter`, then `checked-engine`. When you edit a crate, you can already refer to declarations you changed in its dependencies. Within the group, Cargo uses local paths for development and exact versions for publication.
 
-`patch` gives the closure a `WorkspaceDir` containing the root manifest and all member packages. `members()` yields dependencies before their users. Edits to a dependency are visible when editing the packages that use it. Give each member a distinct package name, including when multiple versions of an upstream package occur in the graph.
+Commands you run in `dir.directory()` see the edited packages and any changes you make to the root `Cargo.toml` with `dir.manifest(...)`. To start from an upstream lockfile, copy it to `dir.path("Cargo.lock")?` and run `cargo update --workspace` there. If the command fails and you return an error, the previous output stays intact.
 
-`manifest` writes the root `Cargo.toml` immediately. To resolve a lockfile, copy the starting lockfile to `workspace.path("Cargo.lock")?` and run `cargo update --workspace` in `workspace.directory()` inside the closure. Return an error if the command fails. Only a successful closure updates the output, using the same [workspace synchronization](#supplying-your-own-sources) as `sync_workspace`.
+`derive` follows normal and build dependencies. To include a crate used only by tests, list it alongside `engine` in the first argument. If your patch adds a dependency on another member, `workspace.dependency(&package)` gives you its manifest entry.
 
-Dependencies within the group use local paths and exact versions. Rust imports, feature names and platform conditions stay in place. Include a test-only crate among the products to generate it too. For an additional dependency introduced by the patch, `workspace.dependency(&package)` on the derived `Workspace` gives the corresponding manifest table.
+Run `cargo publish --workspace` from the generated workspace. For a working example, see [how override builds its own dependencies](../patches/src/main.rs).
 
-Run `cargo publish --workspace` from the generated workspace. See [patches/src/main.rs](../patches/src/main.rs) for a multi-crate setup.
+## Supplying your own sources
+
+If you already prepare your own sources, `sync(staged, output)` updates the entire output directory, removing extra files. Use `sync_workspace` when the output also contains files that other tools maintain.
+
+```rust
+r#override::sync_workspace(staged, output, ["engine", "crates/adapter"])?;
+```
+
+In this example, override removes any extra files in `engine/` and `crates/adapter/`. Elsewhere, it tracks individual files in `.override-source`. If you stop generating `.cargo/config.toml`, the next run removes it and leaves your own `.cargo/local.toml` alone.
+
+`sync` and `sync_workspace` work with default features disabled. They move changed files out of `staged`, so use a temporary directory on the same filesystem as `output`.
 
 ## Using an existing metadata graph
 
-When you already have a `cargo_metadata::Metadata` value, select a package by ID with `Package::from_metadata` and attach Cargo's registry configuration via `Config`:
+`Package::from_metadata` uses the dependency graph you supply. If you plan to derive a workspace, include all the features you intend to ship.
 
 ```rust
 use r#override::{Config, Package};
