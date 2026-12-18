@@ -48,7 +48,15 @@ fn main() -> Result<()> {
 
 `patch` gives the closure a `PackageDir` populated from the registry archive, vendored file list, or Cargo package file list. When the closure succeeds, the output directory mirrors the edited tree. Unchanged files keep their identity and modification time. Keep build products outside that directory.
 
-For sources prepared by another tool, `r#override::sync(staged, output)` moves changes from a disposable directory on the same filesystem. Use a separate output directory for each generated package. Start with an empty or absent directory; the `.override-source` file identifies it on subsequent runs.
+### Supplying your own sources
+
+`r#override::sync(staged, output)` mirrors a disposable source tree into an empty or previously generated directory on the same filesystem. For a workspace that shares its output directory with other tools, pass the directories you generate in full to `sync_workspace`. Both functions are available with default features disabled.
+
+```rust
+r#override::sync_workspace(staged, output, ["engine", "crates/adapter"])?;
+```
+
+Here `engine/` and `crates/adapter/` mirror the staged trees exactly. Other staged files, such as `Cargo.lock` and `.cargo/config.toml`, are managed individually. The `.override-source` file at the workspace root records these paths so a later run can remove a retired package or configuration file while leaving unrelated files such as `.cargo/local.toml` alone.
 
 ## Trying the edited crate
 

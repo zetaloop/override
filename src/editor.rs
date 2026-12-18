@@ -23,7 +23,7 @@ pub use cargo_config2::Config;
 #[cfg(feature = "build")]
 pub use cargo_metadata::{DependencyKind, Target, TargetKind};
 pub use dependency::Dependency;
-pub use output::sync;
+pub use output::{sync, sync_workspace};
 #[cfg(feature = "build")]
 pub use package::Package;
 #[cfg(feature = "build")]
